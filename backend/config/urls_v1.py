@@ -11,6 +11,7 @@ from backend.apps.delivery.routers import router as delivery_router
 from backend.apps.faqs.routers import router as faqs_router
 from backend.apps.favorites.routers import router as favorites_router
 from backend.apps.ingredients.routers import router as ingredients_router
+from backend.apps.newsletters.routers import router as newsletters_router
 from backend.apps.notifications.routers import router as notifications_router
 from backend.apps.open_positions.routers import router as open_positions_router
 from backend.apps.orders.routers import router as orders_router
@@ -33,6 +34,7 @@ router.include_router(contacts_router)
 router.include_router(cms_router)
 router.include_router(delivery_router)
 router.include_router(notifications_router)
+router.include_router(newsletters_router)
 router.include_router(orders_router)
 router.include_router(payments_router)
 router.include_router(quiz_router)
