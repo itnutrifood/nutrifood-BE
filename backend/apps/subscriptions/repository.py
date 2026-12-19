@@ -7,18 +7,20 @@ from uuid import UUID
 
 import asyncpg
 
-from backend.apps.common.db import json_object, rows_affected
+from backend.apps.common.db import json_array, json_object, rows_affected
 from backend.apps.common.enums import (
     SubscriptionActivationSource,
     SubscriptionPlanStatus,
     UserSubscriptionStatus,
 )
 from backend.apps.common.pagination import page_count, page_offset
+from backend.apps.subscriptions.enums import SubscriptionPlanBadge
 from backend.apps.subscriptions.exceptions import (
     ActiveSubscriptionConflictError,
     DuplicateSubscriptionPlanSlugError,
     SubscriptionPlanDeleteConflictError,
     SubscriptionPlanNotFoundError,
+    SubscriptionPlanSampleProductNotFoundError,
     UserSubscriptionNotFoundError,
 )
 from backend.apps.subscriptions.schemas import (
@@ -26,8 +28,10 @@ from backend.apps.subscriptions.schemas import (
     LocalizedText,
     OptionalLocalizedText,
     SubscriptionPlanCreate,
+    SubscriptionPlanDailyScheduleEntry,
     SubscriptionPlanListResponse,
     SubscriptionPlanRead,
+    SubscriptionPlanSampleMealRecord,
     SubscriptionPlanUpdate,
     UserSubscriptionRecord,
 )
@@ -44,9 +48,28 @@ SUBSCRIPTION_PLAN_COLUMNS = """
     status::text AS status,
     sort_order,
     additional_info,
+    tagline,
+    highlights,
+    perks,
+    badge,
+    image_url,
+    daily_schedule,
     created_at,
     updated_at
 """
+
+SUBSCRIPTION_PLAN_SAMPLE_PRODUCT_IDS_COLUMN = """
+    ARRAY(
+        SELECT spp.product_id
+        FROM subscription_plan_products AS spp
+        WHERE spp.subscription_plan_id = subscription_plans.id
+        ORDER BY spp.position
+    ) AS sample_product_ids
+"""
+
+ADMIN_SUBSCRIPTION_PLAN_COLUMNS = (
+    f"{SUBSCRIPTION_PLAN_COLUMNS},{SUBSCRIPTION_PLAN_SAMPLE_PRODUCT_IDS_COLUMN}"
+)
 
 USER_SUBSCRIPTION_COLUMNS = """
     id,
@@ -61,7 +84,15 @@ USER_SUBSCRIPTION_COLUMNS = """
 """
 
 
-def subscription_plan_from_record(record: Mapping[str, object]) -> SubscriptionPlanRead:
+def daily_schedule_from_db(value: object) -> list[SubscriptionPlanDailyScheduleEntry]:
+    return [SubscriptionPlanDailyScheduleEntry.model_validate(item) for item in json_array(value)]
+
+
+def subscription_plan_from_record(
+    record: Mapping[str, object],
+    sample_product_ids: Sequence[UUID] = (),
+) -> SubscriptionPlanRead:
+    badge = cast(str | None, record["badge"])
     return SubscriptionPlanRead(
         id=cast(UUID, record["id"]),
         slug=cast(str, record["slug"]),
@@ -76,8 +107,35 @@ def subscription_plan_from_record(record: Mapping[str, object]) -> SubscriptionP
         status=SubscriptionPlanStatus(cast(str, record["status"])),
         sort_order=cast(int, record["sort_order"]),
         additional_info=LocalizedInfoItems.model_validate(json_object(record["additional_info"])),
+        tagline=OptionalLocalizedText.model_validate(json_object(record["tagline"])),
+        highlights=LocalizedInfoItems.model_validate(json_object(record["highlights"])),
+        perks=LocalizedInfoItems.model_validate(json_object(record["perks"])),
+        badge=SubscriptionPlanBadge(badge) if badge is not None else None,
+        image_url=cast(str | None, record["image_url"]),
+        daily_schedule=daily_schedule_from_db(record["daily_schedule"]),
+        sample_product_ids=list(sample_product_ids),
         created_at=cast(datetime, record["created_at"]),
         updated_at=cast(datetime, record["updated_at"]),
+    )
+
+
+def admin_subscription_plan_from_record(record: Mapping[str, object]) -> SubscriptionPlanRead:
+    return subscription_plan_from_record(
+        record,
+        cast(Sequence[UUID], record["sample_product_ids"]),
+    )
+
+
+def sample_meal_from_record(record: Mapping[str, object]) -> SubscriptionPlanSampleMealRecord:
+    return SubscriptionPlanSampleMealRecord(
+        subscription_plan_id=cast(UUID, record["subscription_plan_id"]),
+        id=cast(UUID, record["id"]),
+        slug=cast(str | None, record["slug"]),
+        title={
+            language: cast(str, value) for language, value in json_object(record["title"]).items()
+        },
+        image_url=cast(str | None, record["image_url"]),
+        price=cast(Decimal, record["price"]),
     )
 
 
@@ -103,60 +161,133 @@ def _localized_info_items_db_value(value: LocalizedInfoItems | None) -> dict[str
     return value.to_db() if value is not None else {}
 
 
+def _daily_schedule_db_value(
+    entries: Sequence[SubscriptionPlanDailyScheduleEntry] | None,
+) -> list[dict[str, object]]:
+    return [entry.to_db() for entry in entries or ()]
+
+
+async def products_exist(pool: asyncpg.Pool, product_ids: Sequence[UUID]) -> bool:
+    if not product_ids:
+        return True
+
+    rows = cast(
+        Sequence[Mapping[str, object]],
+        await pool.fetch(
+            "SELECT id FROM products WHERE id = ANY($1::uuid[])",
+            list(product_ids),
+        ),
+    )
+    existing_product_ids = {cast(UUID, row["id"]) for row in rows}
+    return existing_product_ids == set(product_ids)
+
+
+async def _replace_sample_products(
+    connection: asyncpg.Connection,
+    subscription_plan_id: UUID,
+    product_ids: Sequence[UUID],
+) -> None:
+    await connection.execute(
+        "DELETE FROM subscription_plan_products WHERE subscription_plan_id = $1",
+        subscription_plan_id,
+    )
+    if not product_ids:
+        return
+
+    try:
+        await connection.execute(
+            """
+            INSERT INTO subscription_plan_products (subscription_plan_id, product_id, position)
+            SELECT $1, sample.product_id, sample.position::integer
+            FROM unnest($2::uuid[]) WITH ORDINALITY AS sample(product_id, position)
+            """,
+            subscription_plan_id,
+            list(product_ids),
+        )
+    except asyncpg.ForeignKeyViolationError as exc:
+        raise SubscriptionPlanSampleProductNotFoundError from exc
+
+
 async def create_subscription_plan(
     pool: asyncpg.Pool,
     payload: SubscriptionPlanCreate,
 ) -> SubscriptionPlanRead:
-    try:
-        row = cast(
-            Mapping[str, object] | None,
-            await pool.fetchrow(
-                f"""
-                INSERT INTO subscription_plans (
-                    slug,
-                    name,
-                    description,
-                    price,
-                    billing_interval,
-                    meal_count_label,
-                    is_popular,
-                    status,
-                    sort_order,
-                    additional_info
-                )
-                VALUES (
-                    $1,
-                    $2::jsonb,
-                    $3::jsonb,
-                    $4,
-                    $5::jsonb,
-                    $6::jsonb,
-                    $7,
-                    $8::subscription_plan_status,
-                    $9,
-                    $10::jsonb
-                )
-                RETURNING {SUBSCRIPTION_PLAN_COLUMNS}
-                """,
-                payload.slug,
-                json.dumps(payload.name.to_db()),
-                json.dumps(payload.description.to_db()),
-                payload.price,
-                json.dumps(payload.billing_interval.to_db()),
-                json.dumps(payload.meal_count_label.to_db()),
-                payload.is_popular,
-                payload.status.value,
-                payload.sort_order,
-                json.dumps(payload.additional_info.to_db()),
-            ),
-        )
-    except asyncpg.UniqueViolationError as exc:
-        raise DuplicateSubscriptionPlanSlugError from exc
+    async with pool.acquire() as connection, connection.transaction():
+        try:
+            row = cast(
+                Mapping[str, object] | None,
+                await connection.fetchrow(
+                    f"""
+                    INSERT INTO subscription_plans (
+                        slug,
+                        name,
+                        description,
+                        price,
+                        billing_interval,
+                        meal_count_label,
+                        is_popular,
+                        status,
+                        sort_order,
+                        additional_info,
+                        tagline,
+                        highlights,
+                        perks,
+                        badge,
+                        image_url,
+                        daily_schedule
+                    )
+                    VALUES (
+                        $1,
+                        $2::jsonb,
+                        $3::jsonb,
+                        $4,
+                        $5::jsonb,
+                        $6::jsonb,
+                        $7,
+                        $8::subscription_plan_status,
+                        $9,
+                        $10::jsonb,
+                        $11::jsonb,
+                        $12::jsonb,
+                        $13::jsonb,
+                        $14,
+                        $15,
+                        $16::jsonb
+                    )
+                    RETURNING {SUBSCRIPTION_PLAN_COLUMNS}
+                    """,
+                    payload.slug,
+                    json.dumps(payload.name.to_db()),
+                    json.dumps(payload.description.to_db()),
+                    payload.price,
+                    json.dumps(payload.billing_interval.to_db()),
+                    json.dumps(payload.meal_count_label.to_db()),
+                    payload.is_popular,
+                    payload.status.value,
+                    payload.sort_order,
+                    json.dumps(payload.additional_info.to_db()),
+                    json.dumps(payload.tagline.to_db()),
+                    json.dumps(payload.highlights.to_db()),
+                    json.dumps(payload.perks.to_db()),
+                    payload.badge.value if payload.badge is not None else None,
+                    payload.image_url,
+                    json.dumps(_daily_schedule_db_value(payload.daily_schedule)),
+                ),
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise DuplicateSubscriptionPlanSlugError from exc
 
-    if row is None:
-        raise RuntimeError("Subscription plan insert did not return a row")
+        if row is None:
+            raise RuntimeError("Subscription plan insert did not return a row")
 
-    return subscription_plan_from_record(row)
+        if payload.sample_product_ids:
+            await _replace_sample_products(
+                connection,
+                cast(UUID, row["id"]),
+                payload.sample_product_ids,
+            )
+
+    return subscription_plan_from_record(row, payload.sample_product_ids)
 
 
 async def get_subscription_plan(
@@ -178,6 +309,27 @@ async def get_subscription_plan(
         raise SubscriptionPlanNotFoundError
 
     return subscription_plan_from_record(row)
+
+
+async def get_admin_subscription_plan(
+    pool: asyncpg.Pool,
+    subscription_plan_id: UUID,
+) -> SubscriptionPlanRead:
+    row = cast(
+        Mapping[str, object] | None,
+        await pool.fetchrow(
+            f"""
+            SELECT {ADMIN_SUBSCRIPTION_PLAN_COLUMNS}
+            FROM subscription_plans
+            WHERE id = $1
+            """,
+            subscription_plan_id,
+        ),
+    )
+    if row is None:
+        raise SubscriptionPlanNotFoundError
+
+    return admin_subscription_plan_from_record(row)
 
 
 async def list_subscription_plans(
@@ -213,7 +365,7 @@ async def list_subscription_plans(
         Sequence[Mapping[str, object]],
         await pool.fetch(
             f"""
-            SELECT {SUBSCRIPTION_PLAN_COLUMNS}
+            SELECT {ADMIN_SUBSCRIPTION_PLAN_COLUMNS}
             FROM subscription_plans
             {where_clause}
             ORDER BY sort_order, price, slug
@@ -225,7 +377,7 @@ async def list_subscription_plans(
     )
 
     return SubscriptionPlanListResponse(
-        items=[subscription_plan_from_record(row) for row in rows],
+        items=[admin_subscription_plan_from_record(row) for row in rows],
         total=total,
         page=page,
         limit=limit,
@@ -271,29 +423,60 @@ async def update_subscription_plan(
     if "additional_info" in payload.model_fields_set:
         params.append(json.dumps(_localized_info_items_db_value(payload.additional_info)))
         assignments.append(f"additional_info = ${len(params)}::jsonb")
+    if "tagline" in payload.model_fields_set:
+        params.append(json.dumps(_optional_localized_text_db_value(payload.tagline)))
+        assignments.append(f"tagline = ${len(params)}::jsonb")
+    if "highlights" in payload.model_fields_set:
+        params.append(json.dumps(_localized_info_items_db_value(payload.highlights)))
+        assignments.append(f"highlights = ${len(params)}::jsonb")
+    if "perks" in payload.model_fields_set:
+        params.append(json.dumps(_localized_info_items_db_value(payload.perks)))
+        assignments.append(f"perks = ${len(params)}::jsonb")
+    if "badge" in payload.model_fields_set:
+        params.append(payload.badge.value if payload.badge is not None else None)
+        assignments.append(f"badge = ${len(params)}")
+    if "image_url" in payload.model_fields_set:
+        params.append(payload.image_url)
+        assignments.append(f"image_url = ${len(params)}")
+    if "daily_schedule" in payload.model_fields_set:
+        params.append(json.dumps(_daily_schedule_db_value(payload.daily_schedule)))
+        assignments.append(f"daily_schedule = ${len(params)}::jsonb")
+    if not assignments:
+        # Only the sample products change; touch the plan so updated_at reflects the edit.
+        assignments.append("updated_at = now()")
 
     params.append(subscription_plan_id)
 
-    try:
-        row = cast(
-            Mapping[str, object] | None,
-            await pool.fetchrow(
-                f"""
-                UPDATE subscription_plans
-                SET {", ".join(assignments)}
-                WHERE id = ${len(params)}
-                RETURNING {SUBSCRIPTION_PLAN_COLUMNS}
-                """,
-                *params,
-            ),
+    async with pool.acquire() as connection, connection.transaction():
+        try:
+            row = cast(
+                Mapping[str, object] | None,
+                await connection.fetchrow(
+                    f"""
+                    UPDATE subscription_plans
+                    SET {", ".join(assignments)}
+                    WHERE id = ${len(params)}
+                    RETURNING {ADMIN_SUBSCRIPTION_PLAN_COLUMNS}
+                    """,
+                    *params,
+                ),
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise DuplicateSubscriptionPlanSlugError from exc
+
+        if row is None:
+            raise SubscriptionPlanNotFoundError
+
+        if payload.sample_product_ids is None:
+            return admin_subscription_plan_from_record(row)
+
+        await _replace_sample_products(
+            connection,
+            subscription_plan_id,
+            payload.sample_product_ids,
         )
-    except asyncpg.UniqueViolationError as exc:
-        raise DuplicateSubscriptionPlanSlugError from exc
 
-    if row is None:
-        raise SubscriptionPlanNotFoundError
-
-    return subscription_plan_from_record(row)
+    return subscription_plan_from_record(row, payload.sample_product_ids)
 
 
 async def delete_subscription_plan(pool: asyncpg.Pool, subscription_plan_id: UUID) -> None:
@@ -372,6 +555,40 @@ async def get_active_subscription_plan(
         raise SubscriptionPlanNotFoundError
 
     return subscription_plan_from_record(row)
+
+
+async def list_subscription_plan_sample_meals(
+    pool: asyncpg.Pool,
+    subscription_plan_ids: Sequence[UUID],
+) -> dict[UUID, list[SubscriptionPlanSampleMealRecord]]:
+    if not subscription_plan_ids:
+        return {}
+
+    rows = cast(
+        Sequence[Mapping[str, object]],
+        await pool.fetch(
+            """
+            SELECT
+                spp.subscription_plan_id,
+                p.id,
+                p.slug,
+                p.title,
+                p.images -> 0 ->> 'url' AS image_url,
+                p.price
+            FROM subscription_plan_products AS spp
+            INNER JOIN products AS p ON p.id = spp.product_id
+            WHERE spp.subscription_plan_id = ANY($1::uuid[])
+            ORDER BY spp.subscription_plan_id, spp.position
+            """,
+            list(subscription_plan_ids),
+        ),
+    )
+
+    sample_meals: dict[UUID, list[SubscriptionPlanSampleMealRecord]] = {}
+    for row in rows:
+        sample_meal = sample_meal_from_record(row)
+        sample_meals.setdefault(sample_meal.subscription_plan_id, []).append(sample_meal)
+    return sample_meals
 
 
 async def get_active_user_subscription(

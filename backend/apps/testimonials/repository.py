@@ -8,7 +8,10 @@ import asyncpg
 from backend.apps.common.db import rows_affected
 from backend.apps.common.enums import TestimonialStatus
 from backend.apps.common.pagination import page_count, page_offset
-from backend.apps.testimonials.exceptions import TestimonialNotFoundError
+from backend.apps.testimonials.exceptions import (
+    TestimonialNotFoundError,
+    TestimonialSubscriptionPlanNotFoundError,
+)
 from backend.apps.testimonials.schemas import (
     TestimonialCreate,
     TestimonialListResponse,
@@ -26,6 +29,7 @@ TESTIMONIAL_COLUMNS = """
     rating,
     status::text AS status,
     sort_order,
+    subscription_plan_id,
     created_at,
     updated_at
 """
@@ -42,6 +46,7 @@ def testimonial_from_record(record: Mapping[str, object]) -> TestimonialRead:
         rating=cast(int, record["rating"]),
         status=TestimonialStatus(cast(str, record["status"])),
         sort_order=cast(int, record["sort_order"]),
+        subscription_plan_id=cast(UUID | None, record["subscription_plan_id"]),
         created_at=cast(datetime, record["created_at"]),
         updated_at=cast(datetime, record["updated_at"]),
     )
@@ -51,33 +56,38 @@ async def create_testimonial(
     pool: asyncpg.Pool,
     payload: TestimonialCreate,
 ) -> TestimonialRead:
-    row = cast(
-        Mapping[str, object] | None,
-        await pool.fetchrow(
-            f"""
-            INSERT INTO testimonials (
-                first_name,
-                last_name,
-                author_title,
-                photo_url,
-                review,
-                rating,
-                status,
-                sort_order
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7::testimonial_status, $8)
-            RETURNING {TESTIMONIAL_COLUMNS}
-            """,
-            payload.first_name,
-            payload.last_name,
-            payload.author_title,
-            payload.photo_url,
-            payload.review,
-            payload.rating,
-            payload.status.value,
-            payload.sort_order,
-        ),
-    )
+    try:
+        row = cast(
+            Mapping[str, object] | None,
+            await pool.fetchrow(
+                f"""
+                INSERT INTO testimonials (
+                    first_name,
+                    last_name,
+                    author_title,
+                    photo_url,
+                    review,
+                    rating,
+                    status,
+                    sort_order,
+                    subscription_plan_id
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7::testimonial_status, $8, $9)
+                RETURNING {TESTIMONIAL_COLUMNS}
+                """,
+                payload.first_name,
+                payload.last_name,
+                payload.author_title,
+                payload.photo_url,
+                payload.review,
+                payload.rating,
+                payload.status.value,
+                payload.sort_order,
+                payload.subscription_plan_id,
+            ),
+        )
+    except asyncpg.ForeignKeyViolationError as exc:
+        raise TestimonialSubscriptionPlanNotFoundError from exc
     if row is None:
         raise RuntimeError("Testimonial insert did not return a row")
 
@@ -158,6 +168,7 @@ async def update_testimonial(
         "review",
         "rating",
         "sort_order",
+        "subscription_plan_id",
     )
     for field_name in scalar_fields:
         if field_name in payload.model_fields_set:
@@ -168,18 +179,21 @@ async def update_testimonial(
         assignments.append(f"status = ${len(params)}::testimonial_status")
 
     params.append(testimonial_id)
-    row = cast(
-        Mapping[str, object] | None,
-        await pool.fetchrow(
-            f"""
-            UPDATE testimonials
-            SET {", ".join(assignments)}
-            WHERE id = ${len(params)}
-            RETURNING {TESTIMONIAL_COLUMNS}
-            """,
-            *params,
-        ),
-    )
+    try:
+        row = cast(
+            Mapping[str, object] | None,
+            await pool.fetchrow(
+                f"""
+                UPDATE testimonials
+                SET {", ".join(assignments)}
+                WHERE id = ${len(params)}
+                RETURNING {TESTIMONIAL_COLUMNS}
+                """,
+                *params,
+            ),
+        )
+    except asyncpg.ForeignKeyViolationError as exc:
+        raise TestimonialSubscriptionPlanNotFoundError from exc
     if row is None:
         raise TestimonialNotFoundError
     return testimonial_from_record(row)
@@ -198,17 +212,26 @@ async def list_active_testimonials(
     pool: asyncpg.Pool,
     limit: int,
     cursor: tuple[int, datetime, UUID] | None,
+    subscription_plan_id: UUID | None = None,
 ) -> list[TestimonialRead]:
     params: list[object] = [TestimonialStatus.ACTIVE.value]
+    plan_condition = ""
+    if subscription_plan_id is not None:
+        params.append(subscription_plan_id)
+        plan_condition = f"AND subscription_plan_id = ${len(params)}"
+
     cursor_condition = ""
     if cursor is not None:
         params.extend(cursor)
-        cursor_condition = """
+        sort_order_param = len(params) - 2
+        created_at_param = len(params) - 1
+        id_param = len(params)
+        cursor_condition = f"""
             AND (
-                sort_order > $2
+                sort_order > ${sort_order_param}
                 OR (
-                    sort_order = $2
-                    AND (created_at, id) < ($3, $4)
+                    sort_order = ${sort_order_param}
+                    AND (created_at, id) < (${created_at_param}, ${id_param})
                 )
             )
         """
@@ -221,6 +244,7 @@ async def list_active_testimonials(
             SELECT {TESTIMONIAL_COLUMNS}
             FROM testimonials
             WHERE status = $1::testimonial_status
+            {plan_condition}
             {cursor_condition}
             ORDER BY sort_order, created_at DESC, id DESC
             LIMIT ${len(params)}

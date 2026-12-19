@@ -21,8 +21,14 @@ async def list_public_testimonials(
     pool: DbPool,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     cursor: Annotated[str | None, Query(min_length=1)] = None,
+    subscription_plan_id: Annotated[UUID | None, Query()] = None,
 ) -> CursorPage[PublicTestimonialRead]:
-    return await list_public_testimonials_service(pool, limit, cursor)
+    return await list_public_testimonials_service(
+        pool,
+        limit,
+        cursor,
+        subscription_plan_id=subscription_plan_id,
+    )
 
 
 @router.get("/{testimonial_id}", response_model=PublicTestimonialRead)

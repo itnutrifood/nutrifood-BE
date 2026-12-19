@@ -108,6 +108,22 @@ def test_logging_settings_are_loaded_from_environment(
     assert settings.log_rotation_utc is False
 
 
+def test_sentry_settings_are_optional_and_validate_sampling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SENTRY_DSN", "https://public@example.invalid/1")
+    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", "0.25")
+    monkeypatch.setenv("SENTRY_RELEASE", "test-release")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.sentry_dsn == "https://public@example.invalid/1"
+    assert settings.sentry_traces_sample_rate == 0.25
+    assert settings.sentry_release == "test-release"
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, sentry_traces_sample_rate=1.1)
+
+
 @pytest.mark.parametrize("component", ["../api", "api/log", "API", "api.log", ""])
 def test_logging_component_rejects_unsafe_file_names(component: str) -> None:
     with pytest.raises(ValueError):

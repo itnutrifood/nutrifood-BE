@@ -1,12 +1,15 @@
+import asyncio
 from datetime import UTC, datetime
 from io import BytesIO
 from typing import Any
 from uuid import UUID
 
+import pytest
 from backend.apps.admin import auth as admin_auth_module
 from backend.apps.assets import storage as storage_module
 from backend.apps.assets.dependencies import get_asset_storage
 from backend.apps.assets.exceptions import AssetUploadNotFoundError
+from backend.apps.assets.schemas import AssetPurpose
 from backend.apps.assets.storage import ObjectMetadata, R2ObjectStorage
 from backend.config.database import get_pool
 from fastapi.testclient import TestClient
@@ -29,15 +32,24 @@ def test_r2_storage_extracts_only_canonical_public_object_keys(monkeypatch: Any)
     valid_url = "https://assets.example.test/cdn/products/images/image-id.jpg"
     assert storage.object_key_from_public_url(valid_url) == "products/images/image-id.jpg"
     assert storage.object_key_from_public_url(f"{valid_url}?version=1") is None
-    assert storage.object_key_from_public_url(
-        "https://assets.example.test/cdn/products/%2E%2E/private.jpg"
-    ) is None
-    assert storage.object_key_from_public_url(
-        "https://assets.example.test/cdn-other/products/images/image-id.jpg"
-    ) is None
-    assert storage.object_key_from_public_url(
-        "https://assets.example.test.evil/cdn/products/images/image-id.jpg"
-    ) is None
+    assert (
+        storage.object_key_from_public_url(
+            "https://assets.example.test/cdn/products/%2E%2E/private.jpg"
+        )
+        is None
+    )
+    assert (
+        storage.object_key_from_public_url(
+            "https://assets.example.test/cdn-other/products/images/image-id.jpg"
+        )
+        is None
+    )
+    assert (
+        storage.object_key_from_public_url(
+            "https://assets.example.test.evil/cdn/products/images/image-id.jpg"
+        )
+        is None
+    )
 
 
 class DummyPool:
@@ -71,10 +83,15 @@ class FakeAssetStorage:
     def public_url(self, object_key: str) -> str:
         return f"https://assets.example.test/{object_key}"
 
+    def object_key_from_public_url(self, url: str) -> str | None:
+        prefix = "https://assets.example.test/"
+        return url.removeprefix(prefix) if url.startswith(prefix) else None
+
     async def head_object(self, object_key: str) -> ObjectMetadata:
-        if object_key.startswith("pending/") and not self.staging_exists:
-            raise AssetUploadNotFoundError
-        if object_key.startswith("products/images/") and not self.final_exists:
+        if object_key.startswith("pending/"):
+            if not self.staging_exists:
+                raise AssetUploadNotFoundError
+        elif not self.final_exists:
             raise AssetUploadNotFoundError
         return ObjectMetadata(
             content_type="image/png",
@@ -298,3 +315,203 @@ def test_product_image_policy_rejects_oversized_asset(monkeypatch: Any) -> None:
     assert response.status_code == 422
     assert response.json() == {"detail": "Asset exceeds the 5 MiB limit"}
     assert storage.created_upload is None
+
+
+def test_admin_can_create_subscription_plan_image_upload(monkeypatch: Any) -> None:
+    from backend.apps.assets import service
+
+    monkeypatch.setattr(service, "uuid4", lambda: UPLOAD_ID)
+    storage = FakeAssetStorage(png_bytes())
+    app = configure_test_app(monkeypatch, storage)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/admin/assets/uploads",
+                json={
+                    "purpose": "subscription_plan_image",
+                    "content_type": "image/png",
+                    "size_bytes": len(storage.data),
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 201
+    assert response.json()["upload_id"] == str(UPLOAD_ID)
+    assert response.json()["purpose"] == "subscription_plan_image"
+    assert response.json()["headers"] == {"Content-Type": "image/png"}
+    assert storage.created_upload == (
+        f"pending/subscription-plans/images/{UPLOAD_ID}",
+        "image/png",
+        900,
+    )
+
+
+def test_admin_can_complete_subscription_plan_image_upload(monkeypatch: Any) -> None:
+    data = png_bytes(width=640, height=360)
+    storage = FakeAssetStorage(data)
+    app = configure_test_app(monkeypatch, storage)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                f"/api/v1/admin/assets/uploads/{UPLOAD_ID}/complete",
+                json={
+                    "purpose": "subscription_plan_image",
+                    "content_type": "image/png",
+                    "size_bytes": len(data),
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    final_key = f"subscription-plans/images/{UPLOAD_ID}.png"
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": str(UPLOAD_ID),
+        "purpose": "subscription_plan_image",
+        "object_key": final_key,
+        "url": f"https://assets.example.test/{final_key}",
+        "content_type": "image/png",
+        "size_bytes": len(data),
+        "metadata": {"type": "image", "width": 640, "height": 360},
+    }
+    assert storage.promoted == (
+        f"pending/subscription-plans/images/{UPLOAD_ID}",
+        final_key,
+        "image/png",
+    )
+
+
+def test_completing_subscription_plan_image_upload_is_idempotent(monkeypatch: Any) -> None:
+    data = png_bytes()
+    storage = FakeAssetStorage(data)
+    storage.staging_exists = False
+    storage.final_exists = True
+    app = configure_test_app(monkeypatch, storage)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                f"/api/v1/admin/assets/uploads/{UPLOAD_ID}/complete",
+                json={
+                    "purpose": "subscription_plan_image",
+                    "content_type": "image/png",
+                    "size_bytes": len(data),
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["object_key"] == f"subscription-plans/images/{UPLOAD_ID}.png"
+    assert storage.promoted is None
+
+
+def test_complete_subscription_plan_image_rejects_disguised_file(monkeypatch: Any) -> None:
+    storage = FakeAssetStorage(b"this is not a PNG")
+    app = configure_test_app(monkeypatch, storage)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                f"/api/v1/admin/assets/uploads/{UPLOAD_ID}/complete",
+                json={
+                    "purpose": "subscription_plan_image",
+                    "content_type": "image/png",
+                    "size_bytes": len(storage.data),
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Uploaded file is not a valid image"}
+    assert storage.deleted == [f"pending/subscription-plans/images/{UPLOAD_ID}"]
+    assert storage.promoted is None
+
+
+@pytest.mark.parametrize(
+    ("content_type", "size_bytes", "detail"),
+    [
+        ("image/svg+xml", 1000, "Content type is not allowed for this asset purpose"),
+        ("image/png", 5 * 1024 * 1024 + 1, "Asset exceeds the 5 MiB limit"),
+    ],
+)
+def test_subscription_plan_image_policy_rejects_invalid_upload(
+    monkeypatch: Any,
+    content_type: str,
+    size_bytes: int,
+    detail: str,
+) -> None:
+    storage = FakeAssetStorage(png_bytes())
+    app = configure_test_app(monkeypatch, storage)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/admin/assets/uploads",
+                json={
+                    "purpose": "subscription_plan_image",
+                    "content_type": content_type,
+                    "size_bytes": size_bytes,
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": detail}
+    assert storage.created_upload is None
+
+
+def test_asset_deletion_only_removes_keys_managed_by_the_purpose() -> None:
+    from backend.apps.assets.service import delete_asset_urls, delete_product_image_urls
+
+    product_url = f"https://assets.example.test/products/images/{UPLOAD_ID}.jpg"
+    plan_url = f"https://assets.example.test/subscription-plans/images/{UPLOAD_ID}.webp"
+    unmanaged_urls = [
+        "https://assets.example.test/products/images/not-a-uuid.jpg",
+        f"https://assets.example.test/subscription-plans/images/{UPLOAD_ID}.gif",
+        f"https://other.example.test/subscription-plans/images/{UPLOAD_ID}.png",
+    ]
+    urls = [product_url, plan_url, *unmanaged_urls]
+
+    product_storage = FakeAssetStorage(b"")
+    asyncio.run(delete_product_image_urls(product_storage, urls))
+    assert product_storage.deleted == [f"products/images/{UPLOAD_ID}.jpg"]
+
+    plan_storage = FakeAssetStorage(b"")
+    asyncio.run(delete_asset_urls(plan_storage, AssetPurpose.SUBSCRIPTION_PLAN_IMAGE, urls))
+    assert plan_storage.deleted == [f"subscription-plans/images/{UPLOAD_ID}.webp"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/api/v1/admin/assets/uploads", f"/api/v1/admin/assets/uploads/{UPLOAD_ID}/complete"],
+)
+def test_admin_asset_api_rejects_owner_scoped_user_avatar_purpose(
+    monkeypatch: Any,
+    path: str,
+) -> None:
+    storage = FakeAssetStorage(png_bytes())
+    app = configure_test_app(monkeypatch, storage)
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                path,
+                json={
+                    "purpose": "user_avatar",
+                    "content_type": "image/png",
+                    "size_bytes": len(storage.data),
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 422
+    assert "product_image" in response.text
+    assert storage.created_upload is None
+    assert storage.promoted is None

@@ -67,6 +67,7 @@ async def list_public_testimonials(
     pool: asyncpg.Pool,
     limit: int,
     cursor: str | None,
+    subscription_plan_id: UUID | None = None,
 ) -> CursorPage[PublicTestimonialRead]:
     parsed_cursor: TestimonialCursor | None = None
     if cursor is not None:
@@ -82,6 +83,7 @@ async def list_public_testimonials(
         )
         if parsed_cursor is not None
         else None,
+        subscription_plan_id=subscription_plan_id,
     )
     next_cursor = (
         _testimonial_cursor(testimonials[limit - 1]) if len(testimonials) > limit else None
@@ -111,6 +113,7 @@ def _public_testimonial(testimonial: TestimonialRead) -> PublicTestimonialRead:
         review=testimonial.review,
         rating=testimonial.rating,
         sort_order=testimonial.sort_order,
+        subscription_plan_id=testimonial.subscription_plan_id,
         created_at=testimonial.created_at,
         updated_at=testimonial.updated_at,
     )

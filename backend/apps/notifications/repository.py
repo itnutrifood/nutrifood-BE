@@ -1,5 +1,5 @@
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -151,6 +151,31 @@ async def get_latest_registration(
         cast(str, registration["registration_id"]),
         cast(FcmRegistrationType, registration["registration_type"]),
     )
+
+
+async def list_registrations(
+    pool: asyncpg.Pool,
+    user_id: UUID,
+) -> list[tuple[str, FcmRegistrationType]]:
+    rows = cast(
+        Sequence[Mapping[str, object]],
+        await pool.fetch(
+            """
+            SELECT registration_id, registration_type
+            FROM user_fcm_registrations
+            WHERE user_id = $1
+            ORDER BY last_seen_at DESC, created_at DESC
+            """,
+            user_id,
+        ),
+    )
+    return [
+        (
+            cast(str, row["registration_id"]),
+            cast(FcmRegistrationType, row["registration_type"]),
+        )
+        for row in rows
+    ]
 
 
 async def get_notification_preferences(

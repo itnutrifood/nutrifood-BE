@@ -23,12 +23,15 @@ from backend.apps.products.schemas import (
     OptionalLocalizedText,
     ProductCreate,
     ProductImage,
+    ProductIngredient,
     ProductListResponse,
     ProductRead,
     ProductSort,
     ProductUpdate,
 )
 
+# Rating aggregates cover published reviews only. count(rating) equals count(*) because
+# rating is NOT NULL, and lets the partial (product_id, rating) index answer both subqueries.
 PRODUCT_COLUMNS = """
     p.id,
     p.slug,
@@ -40,6 +43,10 @@ PRODUCT_COLUMNS = """
     p.serving_size,
     p.readiness_time_minutes,
     p.price,
+    p.calories_kcal,
+    p.protein_g,
+    p.carbs_g,
+    p.fat_g,
     p.allergens,
     p.allergen_information,
     p.storage_delivery,
@@ -54,7 +61,32 @@ PRODUCT_COLUMNS = """
         SELECT COALESCE(array_agg(pi.ingredient_id ORDER BY pi.ingredient_id), ARRAY[]::uuid[])
         FROM product_ingredients AS pi
         WHERE pi.product_id = p.id
-    ) AS ingredient_ids
+    ) AS ingredient_ids,
+    (
+        SELECT COALESCE(
+            jsonb_agg(
+                jsonb_build_object('id', ingredient.id, 'name', ingredient.name)
+                ORDER BY ingredient.id
+            ),
+            '[]'::jsonb
+        )
+        FROM product_ingredients AS product_ingredient
+        INNER JOIN ingredients AS ingredient
+            ON ingredient.id = product_ingredient.ingredient_id
+        WHERE product_ingredient.product_id = p.id
+    ) AS ingredients,
+    (
+        SELECT round(avg(review.rating)::numeric, 1)
+        FROM product_reviews AS review
+        WHERE review.product_id = p.id
+            AND review.status = 'published'
+    ) AS rating_average,
+    (
+        SELECT count(review.rating)::integer
+        FROM product_reviews AS review
+        WHERE review.product_id = p.id
+            AND review.status = 'published'
+    ) AS review_count
 """
 
 
@@ -119,6 +151,18 @@ def _category_ids_from_record(value: object) -> list[UUID]:
     raise ValueError("Expected a UUID array")
 
 
+def _product_ingredients_from_record(value: object) -> list[ProductIngredient]:
+    if value is None:
+        return []
+    return [ProductIngredient.model_validate(item) for item in json_array(value)]
+
+
+def _rating_average_from_record(value: object) -> float | None:
+    if value is None:
+        return None
+    return float(cast(Decimal, value))
+
+
 def product_from_record(record: Mapping[str, object]) -> ProductRead:
     return ProductRead(
         id=cast(UUID, record["id"]),
@@ -128,11 +172,16 @@ def product_from_record(record: Mapping[str, object]) -> ProductRead:
         images=[ProductImage.model_validate(item) for item in json_array(record["images"])],
         category_ids=_category_ids_from_record(record["category_ids"]),
         ingredient_ids=_category_ids_from_record(record.get("ingredient_ids")),
+        ingredients=_product_ingredients_from_record(record.get("ingredients")),
         image_tags=LocalizedWords.model_validate(json_object(record["image_tags"])),
         text_tags=LocalizedWords.model_validate(json_object(record["text_tags"])),
         serving_size=OptionalLocalizedText.model_validate(json_object(record["serving_size"])),
         readiness_time_minutes=cast(int | None, record["readiness_time_minutes"]),
         price=cast(Decimal, record["price"]),
+        calories_kcal=cast(int | None, record.get("calories_kcal")),
+        protein_g=cast(Decimal | None, record.get("protein_g")),
+        carbs_g=cast(Decimal | None, record.get("carbs_g")),
+        fat_g=cast(Decimal | None, record.get("fat_g")),
         allergens=LocalizedWords.model_validate(json_object(record["allergens"])),
         allergen_information=OptionalLocalizedText.model_validate(
             json_object(record["allergen_information"])
@@ -140,6 +189,8 @@ def product_from_record(record: Mapping[str, object]) -> ProductRead:
         storage_delivery=OptionalLocalizedText.model_validate(
             json_object(record["storage_delivery"])
         ),
+        rating_average=_rating_average_from_record(record.get("rating_average")),
+        review_count=cast(int | None, record.get("review_count")) or 0,
         created_at=cast(datetime, record["created_at"]),
         updated_at=cast(datetime, record["updated_at"]),
     )
@@ -191,7 +242,11 @@ async def create_product(pool: asyncpg.Pool, payload: ProductCreate) -> ProductR
                         price,
                         allergens,
                         allergen_information,
-                        storage_delivery
+                        storage_delivery,
+                        calories_kcal,
+                        protein_g,
+                        carbs_g,
+                        fat_g
                     )
                     VALUES (
                         $1,
@@ -205,7 +260,11 @@ async def create_product(pool: asyncpg.Pool, payload: ProductCreate) -> ProductR
                         $9,
                         $10::jsonb,
                         $11::jsonb,
-                        $12::jsonb
+                        $12::jsonb,
+                        $13,
+                        $14,
+                        $15,
+                        $16
                     )
                     RETURNING *
                 ),
@@ -213,14 +272,14 @@ async def create_product(pool: asyncpg.Pool, payload: ProductCreate) -> ProductR
                     INSERT INTO product_categories (product_id, category_id)
                     SELECT inserted_product.id, category_id
                     FROM inserted_product
-                    CROSS JOIN unnest($13::uuid[]) AS category_id
+                    CROSS JOIN unnest($17::uuid[]) AS category_id
                     RETURNING category_id
                 ),
                 inserted_ingredients AS (
                     INSERT INTO product_ingredients (product_id, ingredient_id)
                     SELECT inserted_product.id, ingredient_id
                     FROM inserted_product
-                    CROSS JOIN unnest($14::uuid[]) AS ingredient_id
+                    CROSS JOIN unnest($18::uuid[]) AS ingredient_id
                     RETURNING ingredient_id
                 )
                 SELECT {PRODUCT_COLUMNS}
@@ -238,6 +297,10 @@ async def create_product(pool: asyncpg.Pool, payload: ProductCreate) -> ProductR
                 json.dumps(payload.allergens.to_db()),
                 json.dumps(payload.allergen_information.to_db()),
                 json.dumps(payload.storage_delivery.to_db()),
+                payload.calories_kcal,
+                payload.protein_g,
+                payload.carbs_g,
+                payload.fat_g,
                 payload.category_ids,
                 payload.ingredient_ids,
             ),
@@ -252,7 +315,9 @@ async def create_product(pool: asyncpg.Pool, payload: ProductCreate) -> ProductR
     if row is None:
         raise RuntimeError("Product insert did not return a row")
 
+    # Rows written by sibling CTEs are not visible to the final SELECT (same snapshot).
     product = product_from_record(row)
+    product.category_ids = sorted(payload.category_ids)
     product.ingredient_ids = sorted(payload.ingredient_ids)
     return product
 
@@ -368,6 +433,18 @@ async def update_product(
     if "price" in payload.model_fields_set:
         params.append(payload.price)
         assignments.append(f"price = ${len(params)}")
+    if "calories_kcal" in payload.model_fields_set:
+        params.append(payload.calories_kcal)
+        assignments.append(f"calories_kcal = ${len(params)}")
+    if "protein_g" in payload.model_fields_set:
+        params.append(payload.protein_g)
+        assignments.append(f"protein_g = ${len(params)}")
+    if "carbs_g" in payload.model_fields_set:
+        params.append(payload.carbs_g)
+        assignments.append(f"carbs_g = ${len(params)}")
+    if "fat_g" in payload.model_fields_set:
+        params.append(payload.fat_g)
+        assignments.append(f"fat_g = ${len(params)}")
     if "allergens" in payload.model_fields_set:
         params.append(json.dumps(_localized_words_db_value(payload.allergens)))
         assignments.append(f"allergens = ${len(params)}::jsonb")
@@ -378,13 +455,15 @@ async def update_product(
         params.append(json.dumps(_localized_text_db_value(payload.storage_delivery)))
         assignments.append(f"storage_delivery = ${len(params)}::jsonb")
 
-    selected_product_statement = "SELECT id FROM products WHERE id = $1"
+    # The final SELECT reads from selected_product: a plain read of products would use the
+    # statement snapshot taken before the UPDATE and return the old column values.
+    selected_product_statement = "SELECT * FROM products WHERE id = $1"
     if assignments:
         selected_product_statement = f"""
             UPDATE products
             SET {", ".join(assignments)}
             WHERE id = $1
-            RETURNING id
+            RETURNING *
         """
 
     category_ctes = ""
@@ -440,8 +519,7 @@ async def update_product(
                 {category_ctes}
                 {ingredient_ctes}
                 SELECT {PRODUCT_COLUMNS}
-                FROM products AS p
-                WHERE p.id = (SELECT id FROM selected_product)
+                FROM selected_product AS p
                 """,
                 *params,
             ),
@@ -457,6 +535,8 @@ async def update_product(
         raise ProductNotFoundError
 
     product = product_from_record(row)
+    if category_ids_were_set:
+        product.category_ids = sorted(cast(list[UUID], payload.category_ids))
     if ingredient_ids_were_set:
         product.ingredient_ids = sorted(cast(list[UUID], payload.ingredient_ids))
     return product

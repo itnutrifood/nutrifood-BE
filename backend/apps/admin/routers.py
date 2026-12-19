@@ -11,6 +11,8 @@ from backend.apps.newsletters.admin_routers import router as newsletters_router
 from backend.apps.open_positions.admin_routers import router as open_positions_router
 from backend.apps.orders.admin_routers import router as orders_router
 from backend.apps.products.admin_routers import router as products_router
+from backend.apps.promotions.admin_routers import router as promo_codes_router
+from backend.apps.reviews.admin_routers import router as reviews_router
 from backend.apps.subscriptions.admin_routers import router as subscriptions_router
 from backend.apps.testimonials.admin_routers import router as testimonials_router
 
@@ -36,6 +38,8 @@ protected_router.include_router(newsletters_router)
 protected_router.include_router(open_positions_router)
 protected_router.include_router(orders_router)
 protected_router.include_router(products_router)
+protected_router.include_router(reviews_router)
+protected_router.include_router(promo_codes_router)
 protected_router.include_router(subscriptions_router)
 protected_router.include_router(testimonials_router)
 

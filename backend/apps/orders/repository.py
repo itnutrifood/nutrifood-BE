@@ -15,6 +15,7 @@ from backend.apps.orders.schemas import (
     OrderItemRead,
     OrderListResponse,
     OrderRead,
+    OrderStatusEventRead,
     OrderSummaryRead,
 )
 from backend.apps.products.schemas import LocalizedText
@@ -30,6 +31,8 @@ ORDER_COLUMNS = """
     o.payment_method,
     o.payment_status,
     o.subtotal,
+    o.promo_code,
+    o.discount_amount,
     o.delivery_fee,
     o.total,
     o.currency,
@@ -67,6 +70,33 @@ ORDER_ITEM_COLUMNS = """
     oi.line_total
 """
 
+ORDER_PREVIEW_IMAGE_LIMIT = 3
+
+# The first image of the product an order item points to; NULL once the product is deleted.
+ORDER_ITEM_IMAGE_URL = "p.images -> 0 ->> 'url'"
+
+# Item count and thumbnails for order lists, computed per order row without loading every item.
+ORDER_PREVIEW_COLUMNS = """
+    order_preview.item_count,
+    order_preview.preview_image_urls
+"""
+ORDER_PREVIEW_JOIN = f"""
+    CROSS JOIN LATERAL (
+        SELECT
+            coalesce(sum(oi.quantity), 0)::integer AS item_count,
+            coalesce(
+                (
+                    array_agg({ORDER_ITEM_IMAGE_URL} ORDER BY oi.position)
+                    FILTER (WHERE {ORDER_ITEM_IMAGE_URL} IS NOT NULL)
+                )[1:{ORDER_PREVIEW_IMAGE_LIMIT}],
+                ARRAY[]::text[]
+            ) AS preview_image_urls
+        FROM order_items AS oi
+        LEFT JOIN products AS p ON p.id = oi.product_id
+        WHERE oi.order_id = o.id
+    ) AS order_preview
+"""
+
 
 def order_item_from_record(record: Mapping[str, object]) -> OrderItemRead:
     return OrderItemRead(
@@ -80,7 +110,38 @@ def order_item_from_record(record: Mapping[str, object]) -> OrderItemRead:
     )
 
 
+def order_status_event_from_record(record: Mapping[str, object]) -> OrderStatusEventRead:
+    return OrderStatusEventRead(
+        status=OrderStatus(cast(str, record["status"])),
+        created_at=cast(datetime, record["created_at"]),
+    )
+
+
+def preview_image_urls_from_items(item_records: Sequence[Mapping[str, object]]) -> list[str]:
+    """Match ORDER_PREVIEW_JOIN for item rows from fetch_order_items, ordered by position."""
+    image_urls = [
+        image_url
+        for record in item_records
+        if (image_url := cast(str | None, record["image_url"])) is not None
+    ]
+    return image_urls[:ORDER_PREVIEW_IMAGE_LIMIT]
+
+
 def order_summary_from_record(record: Mapping[str, object]) -> OrderSummaryRead:
+    """Build an order list row; the record must include ORDER_PREVIEW_COLUMNS."""
+    return _order_summary_from_record(
+        record,
+        item_count=cast(int, record["item_count"]),
+        preview_image_urls=list(cast(Sequence[str], record["preview_image_urls"])),
+    )
+
+
+def _order_summary_from_record(
+    record: Mapping[str, object],
+    *,
+    item_count: int,
+    preview_image_urls: list[str],
+) -> OrderSummaryRead:
     return OrderSummaryRead(
         id=cast(UUID, record["id"]),
         order_number=cast(str, record["order_number"]),
@@ -90,6 +151,8 @@ def order_summary_from_record(record: Mapping[str, object]) -> OrderSummaryRead:
         payment_method=PaymentMethod(cast(str, record["payment_method"])),
         payment_status=PaymentStatus(cast(str, record["payment_status"])),
         subtotal=cast(Decimal, record["subtotal"]),
+        promo_code=cast(str | None, record["promo_code"]),
+        discount_amount=cast(Decimal, record["discount_amount"]),
         delivery_fee=cast(Decimal, record["delivery_fee"]),
         total=cast(Decimal, record["total"]),
         currency=cast(str, record["currency"]),
@@ -100,14 +163,21 @@ def order_summary_from_record(record: Mapping[str, object]) -> OrderSummaryRead:
         requested_delivery_at=cast(datetime | None, record["requested_delivery_at"]),
         created_at=cast(datetime, record["created_at"]),
         updated_at=cast(datetime, record["updated_at"]),
+        item_count=item_count,
+        preview_image_urls=preview_image_urls,
     )
 
 
 def order_from_records(
     order_record: Mapping[str, object],
     item_records: Sequence[Mapping[str, object]],
+    status_event_records: Sequence[Mapping[str, object]],
 ) -> OrderRead:
-    summary = order_summary_from_record(order_record)
+    summary = _order_summary_from_record(
+        order_record,
+        item_count=sum(cast(int, record["quantity"]) for record in item_records),
+        preview_image_urls=preview_image_urls_from_items(item_records),
+    )
     latitude_value = cast(Decimal | None, order_record["delivery_latitude"])
     longitude_value = cast(Decimal | None, order_record["delivery_longitude"])
     return OrderRead(
@@ -136,6 +206,45 @@ def order_from_records(
         ),
         delivery_notes=cast(str | None, order_record["delivery_notes"]),
         items=[order_item_from_record(record) for record in item_records],
+        status_history=[order_status_event_from_record(record) for record in status_event_records],
+    )
+
+
+async def fetch_order_items(
+    connection: asyncpg.Connection | asyncpg.Pool,
+    order_id: UUID,
+) -> Sequence[Mapping[str, object]]:
+    """Return order items by position, with the current product image when available."""
+    return cast(
+        Sequence[Mapping[str, object]],
+        await connection.fetch(
+            f"""
+            SELECT {ORDER_ITEM_COLUMNS}, {ORDER_ITEM_IMAGE_URL} AS image_url
+            FROM order_items AS oi
+            LEFT JOIN products AS p ON p.id = oi.product_id
+            WHERE oi.order_id = $1
+            ORDER BY oi.position
+            """,
+            order_id,
+        ),
+    )
+
+
+async def fetch_order_status_events(
+    connection: asyncpg.Connection | asyncpg.Pool,
+    order_id: UUID,
+) -> Sequence[Mapping[str, object]]:
+    return cast(
+        Sequence[Mapping[str, object]],
+        await connection.fetch(
+            """
+            SELECT e.status, e.created_at
+            FROM order_status_events AS e
+            WHERE e.order_id = $1
+            ORDER BY e.created_at, e.id
+            """,
+            order_id,
+        ),
     )
 
 
@@ -173,8 +282,9 @@ async def list_orders(
         Sequence[Mapping[str, object]],
         await pool.fetch(
             f"""
-            SELECT {ORDER_COLUMNS}
+            SELECT {ORDER_COLUMNS}, {ORDER_PREVIEW_COLUMNS}
             FROM orders AS o
+            {ORDER_PREVIEW_JOIN}
             {where_clause}
             ORDER BY o.created_at DESC, o.id DESC
             LIMIT ${len(params) - 1}
@@ -217,19 +327,11 @@ async def _get_order(
     if order_row is None:
         raise OrderNotFoundError
 
-    item_rows = cast(
-        Sequence[Mapping[str, object]],
-        await pool.fetch(
-            f"""
-            SELECT {ORDER_ITEM_COLUMNS}
-            FROM order_items AS oi
-            WHERE oi.order_id = $1
-            ORDER BY oi.position
-            """,
-            order_id,
-        ),
+    return order_from_records(
+        order_row,
+        await fetch_order_items(pool, order_id),
+        await fetch_order_status_events(pool, order_id),
     )
-    return order_from_records(order_row, item_rows)
 
 
 async def get_user_order(pool: asyncpg.Pool, user_id: UUID, order_id: UUID) -> OrderRead:
@@ -266,14 +368,24 @@ async def update_order_status(
     order_id: UUID,
     status: OrderStatus,
 ) -> tuple[OrderRead, bool]:
+    # Record the step in the same statement as the update, and only when the status changed.
     order_row = cast(
         Mapping[str, object] | None,
         await pool.fetchrow(
             f"""
-            UPDATE orders AS o
-            SET status = $1
-            WHERE o.id = $2 AND o.status IS DISTINCT FROM $1
-            RETURNING {ORDER_COLUMNS}
+            WITH updated_order AS (
+                UPDATE orders AS o
+                SET status = $1
+                WHERE o.id = $2 AND o.status IS DISTINCT FROM $1
+                RETURNING {ORDER_COLUMNS}
+            ),
+            recorded_status_event AS (
+                INSERT INTO order_status_events (order_id, status, created_at)
+                SELECT updated_order.id, updated_order.status, updated_order.updated_at
+                FROM updated_order
+            )
+            SELECT {ORDER_COLUMNS}
+            FROM updated_order AS o
             """,
             status.value,
             order_id,
@@ -282,16 +394,11 @@ async def update_order_status(
     if order_row is None:
         return await get_admin_order(pool, order_id), False
 
-    item_rows = cast(
-        Sequence[Mapping[str, object]],
-        await pool.fetch(
-            f"""
-            SELECT {ORDER_ITEM_COLUMNS}
-            FROM order_items AS oi
-            WHERE oi.order_id = $1
-            ORDER BY oi.position
-            """,
-            order_id,
+    return (
+        order_from_records(
+            order_row,
+            await fetch_order_items(pool, order_id),
+            await fetch_order_status_events(pool, order_id),
         ),
+        True,
     )
-    return order_from_records(order_row, item_rows), True

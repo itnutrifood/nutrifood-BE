@@ -14,6 +14,7 @@ NEXT_CATEGORY_ID = UUID("00000000-0000-0000-0000-000000000002")
 PRODUCT_ID = UUID("10000000-0000-0000-0000-000000000001")
 NEXT_PRODUCT_ID = UUID("10000000-0000-0000-0000-000000000002")
 INGREDIENT_ID = UUID("20000000-0000-0000-0000-000000000001")
+NEXT_INGREDIENT_ID = UUID("20000000-0000-0000-0000-000000000002")
 USER_ID = UUID("40000000-0000-0000-0000-000000000001")
 SUBSCRIPTION_PLAN_ID = UUID("30000000-0000-0000-0000-000000000001")
 NEXT_SUBSCRIPTION_PLAN_ID = UUID("30000000-0000-0000-0000-000000000002")
@@ -100,6 +101,30 @@ def product_record(
     }
 
 
+def detailed_product_record(**kwargs: Any) -> dict[str, object]:
+    """A product row as returned by PRODUCT_COLUMNS, including nutrition and ingredients."""
+    return {
+        **product_record(**kwargs),
+        "calories_kcal": 420,
+        "protein_g": Decimal("28.0"),
+        "carbs_g": Decimal("45.5"),
+        "fat_g": Decimal("12.0"),
+        # Aggregated by ingredient id in SQL; the API orders by localized name.
+        "ingredients": json.dumps(
+            [
+                {
+                    "id": str(INGREDIENT_ID),
+                    "name": {"HY-AM": "Սպանախ", "EN-US": "Spinach", "RU-RU": "Шпинат"},
+                },
+                {
+                    "id": str(NEXT_INGREDIENT_ID),
+                    "name": {"HY-AM": "Սիսեռ", "EN-US": "Chickpeas", "RU-RU": "Нут"},
+                },
+            ]
+        ),
+    }
+
+
 def product_search_record(
     *,
     product_id: UUID = PRODUCT_ID,
@@ -117,12 +142,30 @@ def product_search_record(
     }
 
 
+def subscription_daily_schedule() -> list[dict[str, object]]:
+    return [
+        {
+            "time": "08:00",
+            "label": localized_text("Breakfast"),
+            "meal_name": localized_text("Protein oats"),
+            "calories_kcal": 420,
+        },
+        {
+            "time": "11:00",
+            "label": localized_text("Snack"),
+            "meal_name": {"EN-US": "Greek yogurt"},
+        },
+        {"time": "13:30", "label": localized_text("Lunch"), "calories_kcal": 650},
+    ]
+
+
 def subscription_record(
     *,
     subscription_plan_id: UUID = SUBSCRIPTION_PLAN_ID,
     slug: str = "protein-pack",
     price: Decimal = Decimal("129.00"),
     sort_order: int = 20,
+    daily_schedule: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     return {
         "id": subscription_plan_id,
@@ -136,8 +179,40 @@ def subscription_record(
         "status": "active",
         "sort_order": sort_order,
         "additional_info": json.dumps(localized_words("45g+ protein per meal")),
+        "tagline": json.dumps(localized_text("Engineered for peak performance")),
+        "highlights": json.dumps(localized_words("42g+ protein")),
+        "perks": json.dumps(
+            {
+                "EN-US": ["Free delivery", "Cancel or pause anytime"],
+                "RU-RU": ["Free delivery RU"],
+            }
+        ),
+        "badge": "best_value",
+        "image_url": "https://cdn.example.test/subscription-plans/images/protein-pack.webp",
+        "daily_schedule": json.dumps(
+            subscription_daily_schedule() if daily_schedule is None else daily_schedule
+        ),
         "created_at": NOW,
         "updated_at": NOW,
+    }
+
+
+def sample_meal_record(
+    *,
+    subscription_plan_id: UUID = SUBSCRIPTION_PLAN_ID,
+    product_id: UUID = PRODUCT_ID,
+    slug: str | None = "mediterranean-bowl",
+    title: str = "Mediterranean Bowl",
+    image_url: str | None = "https://cdn.example.test/mediterranean-bowl.jpg",
+    price: Decimal = Decimal("12.99"),
+) -> dict[str, object]:
+    return {
+        "subscription_plan_id": subscription_plan_id,
+        "id": product_id,
+        "slug": slug,
+        "title": json.dumps(localized_text(title)),
+        "image_url": image_url,
+        "price": price,
     }
 
 
@@ -305,6 +380,77 @@ class PublicProductLanguageSearchPool:
         return []
 
 
+class PublicProductDetailsPool:
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        self.queries.append(query)
+        assert "FROM products AS p" in query
+        return [
+            detailed_product_record(),
+            product_record(product_id=NEXT_PRODUCT_ID, slug="fresh-bowl"),
+        ]
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
+        self.queries.append(query)
+        assert "FROM products AS p" in query
+        assert args == (PRODUCT_ID,) or args == ("mediterranean-bowl",)
+        return detailed_product_record()
+
+
+def test_public_products_include_ingredients_and_nutrition(monkeypatch: Any) -> None:
+    pool = PublicProductDetailsPool()
+    app = configure_test_app(monkeypatch, pool)
+
+    try:
+        with TestClient(app) as client:
+            listed = client.get("/api/v1/en-us/products?limit=2")
+            list_queries = list(pool.queries)
+            by_id = client.get(f"/api/v1/ru-ru/products/{PRODUCT_ID}")
+            by_slug = client.get("/api/v1/hy-am/products/by-slug/mediterranean-bowl")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert listed.status_code == 200
+    first, second = listed.json()["items"]
+    assert first["ingredients"] == [
+        {"id": str(NEXT_INGREDIENT_ID), "name": "Chickpeas"},
+        {"id": str(INGREDIENT_ID), "name": "Spinach"},
+    ]
+    assert first["user_blacklisted_ingredients_matches"] == []
+    assert first["calories_kcal"] == 420
+    assert first["protein_g"] == "28.0"
+    assert first["carbs_g"] == "45.5"
+    assert first["fat_g"] == "12.0"
+    assert first["price"] == "12.99"
+    assert second["ingredients"] == []
+    assert second["calories_kcal"] is None
+    assert second["protein_g"] is None
+    assert second["carbs_g"] is None
+    assert second["fat_g"] is None
+
+    # Ingredients are aggregated in the product query itself: one query per page, no N+1.
+    assert len(list_queries) == 1
+    assert "jsonb_build_object('id', ingredient.id, 'name', ingredient.name)" in list_queries[0]
+    assert "ORDER BY ingredient.id" in list_queries[0]
+    assert "p.calories_kcal" in list_queries[0]
+    assert "p.fat_g" in list_queries[0]
+
+    assert by_id.status_code == 200
+    assert by_id.json()["ingredients"] == [
+        {"id": str(NEXT_INGREDIENT_ID), "name": "Нут"},
+        {"id": str(INGREDIENT_ID), "name": "Шпинат"},
+    ]
+    assert by_id.json()["protein_g"] == "28.0"
+    assert by_slug.status_code == 200
+    assert by_slug.json()["ingredients"] == [
+        {"id": str(NEXT_INGREDIENT_ID), "name": "Սիսեռ"},
+        {"id": str(INGREDIENT_ID), "name": "Սպանախ"},
+    ]
+    assert by_slug.json()["calories_kcal"] == 420
+
+
 class BlacklistedProductPool:
     def __init__(self) -> None:
         self.match_requests = 0
@@ -320,14 +466,14 @@ class BlacklistedProductPool:
             return [{"product_id": PRODUCT_ID, "ingredient_id": INGREDIENT_ID, "name": "Арахис"}]
         assert "FROM products AS p" in query
         return [
-            product_record(),
+            detailed_product_record(),
             product_record(product_id=NEXT_PRODUCT_ID, slug="fresh-bowl"),
         ]
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
         assert "FROM products AS p" in query
         assert args == (PRODUCT_ID,) or args == ("mediterranean-bowl",)
-        return product_record()
+        return detailed_product_record()
 
 
 def test_authenticated_product_list_and_details_show_localized_blacklist_matches(
@@ -357,13 +503,31 @@ def test_authenticated_product_list_and_details_show_localized_blacklist_matches
     assert by_id.json()["user_blacklisted_ingredients_matches"] == expected
     assert by_slug.status_code == 200
     assert by_slug.json()["user_blacklisted_ingredients_matches"] == expected
+    assert [item["name"] for item in by_slug.json()["ingredients"]] == ["Нут", "Шпинат"]
     assert pool.match_requests == 3
 
 
 class PublicSubscriptionListPool:
+    def __init__(self) -> None:
+        self.sample_meal_lookups: list[tuple[object, ...]] = []
+
     async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
         if "count(*)" in query or "OFFSET" in query:
             raise AssertionError(f"Unexpected pagination query: {query}")
+
+        if "FROM subscription_plan_products AS spp" in query:
+            assert "ORDER BY spp.subscription_plan_id, spp.position" in query
+            self.sample_meal_lookups.append(args)
+            return [
+                sample_meal_record(
+                    product_id=NEXT_PRODUCT_ID,
+                    slug=None,
+                    title="Chicken Bowl",
+                    image_url=None,
+                    price=Decimal("10.50"),
+                ),
+                sample_meal_record(),
+            ]
 
         assert "status = $1::subscription_plan_status" in query
         assert "is_popular = $2" in query
@@ -378,6 +542,25 @@ class PublicSubscriptionListPool:
                 sort_order=30,
             ),
         ]
+
+
+class PublicSubscriptionReadPool:
+    def __init__(self, *, daily_schedule: list[dict[str, object]] | None = None) -> None:
+        self.sample_meal_lookups: list[tuple[object, ...]] = []
+        self.daily_schedule = daily_schedule
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
+        assert "FROM subscription_plans" in query
+        assert "daily_schedule" in query
+        assert "status = $2::subscription_plan_status" in query
+        assert args == (SUBSCRIPTION_PLAN_ID, "active")
+        return subscription_record(daily_schedule=self.daily_schedule)
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        assert "FROM subscription_plan_products AS spp" in query
+        assert "INNER JOIN products AS p ON p.id = spp.product_id" in query
+        self.sample_meal_lookups.append(args)
+        return [sample_meal_record()]
 
 
 class PublicSubscriptionReadNotFoundPool:
@@ -511,6 +694,8 @@ def test_public_product_can_be_read_directly_by_slug(monkeypatch: Any) -> None:
     assert response.status_code == 200
     assert response.json()["id"] == str(PRODUCT_ID)
     assert response.json()["title"] == "Mediterranean Bowl RU"
+    assert response.json()["ingredients"] == []
+    assert response.json()["calories_kcal"] is None
 
 
 def test_public_product_slug_lookup_returns_not_found(monkeypatch: Any) -> None:
@@ -610,7 +795,8 @@ def test_public_products_reject_invalid_search(monkeypatch: Any, search: str) ->
 
 
 def test_public_subscriptions_use_cursor_pagination(monkeypatch: Any) -> None:
-    app = configure_test_app(monkeypatch, PublicSubscriptionListPool())
+    pool = PublicSubscriptionListPool()
+    app = configure_test_app(monkeypatch, pool)
 
     try:
         with TestClient(app) as client:
@@ -624,12 +810,154 @@ def test_public_subscriptions_use_cursor_pagination(monkeypatch: Any) -> None:
     assert payload["items"][0]["slug"] == "protein-pack"
     assert payload["items"][0]["name"] == "Protein Pack"
     assert payload["items"][0]["additional_info"] == ["45g+ protein per meal"]
+    assert payload["items"][0]["tagline"] == "Engineered for peak performance"
+    assert payload["items"][0]["highlights"] == ["42g+ protein"]
+    assert payload["items"][0]["perks"] == ["Free delivery", "Cancel or pause anytime"]
+    assert payload["items"][0]["badge"] == "best_value"
+    assert payload["items"][0]["image_url"] == (
+        "https://cdn.example.test/subscription-plans/images/protein-pack.webp"
+    )
+    assert payload["items"][0]["sample_meals"] == [
+        {
+            "id": str(NEXT_PRODUCT_ID),
+            "slug": None,
+            "title": "Chicken Bowl",
+            "image_url": None,
+            "price": "10.50",
+        },
+        {
+            "id": str(PRODUCT_ID),
+            "slug": "mediterranean-bowl",
+            "title": "Mediterranean Bowl",
+            "image_url": "https://cdn.example.test/mediterranean-bowl.jpg",
+            "price": "12.99",
+        },
+    ]
+    assert payload["items"][0]["daily_schedule"] == [
+        {
+            "time": "08:00",
+            "label": "Breakfast",
+            "meal_name": "Protein oats",
+            "calories_kcal": 420,
+        },
+        {"time": "11:00", "label": "Snack", "meal_name": "Greek yogurt", "calories_kcal": None},
+        {"time": "13:30", "label": "Lunch", "meal_name": None, "calories_kcal": 650},
+    ]
+    assert payload["items"][0]["daily_calories_total"] == 1070
+    # One batched lookup for the returned page only, not one query per plan.
+    assert pool.sample_meal_lookups == [([SUBSCRIPTION_PLAN_ID],)]
     assert decode_cursor(str(payload["next_cursor"])) == {
         "sort_order": 20,
         "price": "129.00",
         "slug": "protein-pack",
         "id": str(SUBSCRIPTION_PLAN_ID),
     }
+
+
+def test_public_subscription_read_includes_localized_details(monkeypatch: Any) -> None:
+    pool = PublicSubscriptionReadPool()
+    app = configure_test_app(monkeypatch, pool)
+
+    try:
+        with TestClient(app) as client:
+            response = client.get(f"/api/v1/hy-am/subscriptions/{SUBSCRIPTION_PLAN_ID}")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["tagline"] == "Engineered for peak performance HY"
+    assert payload["highlights"] == ["42g+ protein HY"]
+    assert payload["perks"] == []
+    assert payload["badge"] == "best_value"
+    assert payload["sample_meals"] == [
+        {
+            "id": str(PRODUCT_ID),
+            "slug": "mediterranean-bowl",
+            "title": "Mediterranean Bowl HY",
+            "image_url": "https://cdn.example.test/mediterranean-bowl.jpg",
+            "price": "12.99",
+        }
+    ]
+    # meal_name falls back to null when it has no value in the requested language.
+    assert payload["daily_schedule"] == [
+        {
+            "time": "08:00",
+            "label": "Breakfast HY",
+            "meal_name": "Protein oats HY",
+            "calories_kcal": 420,
+        },
+        {"time": "11:00", "label": "Snack HY", "meal_name": None, "calories_kcal": None},
+        {"time": "13:30", "label": "Lunch HY", "meal_name": None, "calories_kcal": 650},
+    ]
+    assert payload["daily_calories_total"] == 1070
+    assert pool.sample_meal_lookups == [([SUBSCRIPTION_PLAN_ID],)]
+
+
+@pytest.mark.parametrize(
+    ("daily_schedule", "expected_daily_schedule"),
+    [
+        pytest.param([], [], id="empty-schedule"),
+        pytest.param(
+            [
+                {"time": "08:00", "label": localized_text("Breakfast")},
+                {
+                    "time": "13:00",
+                    "label": localized_text("Lunch"),
+                    "meal_name": {"RU-RU": "Lunch bowl RU"},
+                },
+            ],
+            [
+                {
+                    "time": "08:00",
+                    "label": "Breakfast RU",
+                    "meal_name": None,
+                    "calories_kcal": None,
+                },
+                {
+                    "time": "13:00",
+                    "label": "Lunch RU",
+                    "meal_name": "Lunch bowl RU",
+                    "calories_kcal": None,
+                },
+            ],
+            id="schedule-without-calories",
+        ),
+    ],
+)
+def test_public_subscription_daily_calories_total_is_null_without_calories(
+    monkeypatch: Any,
+    daily_schedule: list[dict[str, object]],
+    expected_daily_schedule: list[dict[str, object]],
+) -> None:
+    app = configure_test_app(monkeypatch, PublicSubscriptionReadPool(daily_schedule=daily_schedule))
+
+    try:
+        with TestClient(app) as client:
+            response = client.get(f"/api/v1/ru-ru/subscriptions/{SUBSCRIPTION_PLAN_ID}")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["daily_schedule"] == expected_daily_schedule
+    assert response.json()["daily_calories_total"] is None
+
+
+def test_public_subscription_daily_calories_total_counts_zero_calories(monkeypatch: Any) -> None:
+    daily_schedule: list[dict[str, object]] = [
+        {"time": "07:00", "label": localized_text("Water"), "calories_kcal": 0},
+        {"time": "08:00", "label": localized_text("Breakfast")},
+    ]
+    app = configure_test_app(monkeypatch, PublicSubscriptionReadPool(daily_schedule=daily_schedule))
+
+    try:
+        with TestClient(app) as client:
+            response = client.get(f"/api/v1/en-us/subscriptions/{SUBSCRIPTION_PLAN_ID}")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["daily_calories_total"] == 0
 
 
 def test_public_subscription_read_requires_active_plan(monkeypatch: Any) -> None:

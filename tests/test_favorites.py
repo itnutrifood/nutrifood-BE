@@ -15,6 +15,22 @@ NEXT_PRODUCT_ID = UUID("10000000-0000-0000-0000-000000000002")
 CATEGORY_ID = UUID("00000000-0000-0000-0000-000000000001")
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
+INGREDIENT_ID = UUID("20000000-0000-0000-0000-000000000001")
+PRODUCT_DETAILS: dict[str, object] = {
+    "calories_kcal": 420,
+    "protein_g": Decimal("28.0"),
+    "carbs_g": Decimal("45.5"),
+    "fat_g": Decimal("12.0"),
+    "ingredients": json.dumps(
+        [
+            {
+                "id": str(INGREDIENT_ID),
+                "name": {"HY-AM": "Սպանախ", "EN-US": "Spinach", "RU-RU": "Шпинат"},
+            }
+        ]
+    ),
+}
+
 
 class DummyPool:
     async def close(self) -> None:
@@ -91,7 +107,7 @@ class FavoritePool:
         assert "ORDER BY uf.created_at DESC, uf.product_id DESC" in query
         assert args == (USER_ID, 2)
         return [
-            product_record(PRODUCT_ID, NOW),
+            {**product_record(PRODUCT_ID, NOW), **PRODUCT_DETAILS},
             product_record(NEXT_PRODUCT_ID, NOW),
         ]
 
@@ -137,6 +153,9 @@ def test_list_favorites_returns_localized_products_with_cursor(monkeypatch: Any)
     assert payload["limit"] == 1
     assert payload["items"][0]["id"] == str(PRODUCT_ID)
     assert payload["items"][0]["title"] == "Mediterranean Bowl"
+    assert payload["items"][0]["ingredients"] == [{"id": str(INGREDIENT_ID), "name": "Spinach"}]
+    assert payload["items"][0]["calories_kcal"] == 420
+    assert payload["items"][0]["carbs_g"] == "45.5"
     assert decode_cursor(str(payload["next_cursor"])) == {
         "created_at": NOW.isoformat(),
         "product_id": str(PRODUCT_ID),

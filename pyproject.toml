@@ -20,6 +20,7 @@ celery = {version = "5.6.3", extras = ["redis"]}
 concurrent-log-handler = "==0.9.29"
 sendgrid = "6.12.5"
 httpx = "==0.28.1"
+sentry-sdk = "2.61.1"
 
 [tool.poetry.group.dev.dependencies]
 mypy = "==2.1.0"

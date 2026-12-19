@@ -16,7 +16,7 @@ from pydantic import (
 
 from backend.apps.common.enums import LanguageCode
 from backend.apps.common.pagination import Page
-from backend.apps.ingredients.schemas import PublicIngredientRead
+from backend.apps.ingredients.schemas import LocalizedIngredientName, PublicIngredientRead
 
 ProductSlug = Annotated[
     str,
@@ -42,6 +42,10 @@ ImageDimension = Annotated[int, Field(ge=1, le=MAX_PRODUCT_IMAGE_DIMENSION)]
 ImageSizeBytes = Annotated[int, Field(ge=1, le=MAX_PRODUCT_IMAGE_SIZE_BYTES)]
 ReadinessTimeMinutes = Annotated[int, Field(ge=1, le=24 * 60)]
 ProductPrice = Annotated[Decimal, Field(ge=Decimal("0"), max_digits=10, decimal_places=2)]
+MAX_PRODUCT_CALORIES_KCAL = 10_000
+ProductCaloriesKcal = Annotated[int, Field(ge=0, le=MAX_PRODUCT_CALORIES_KCAL)]
+# Matches numeric(6, 1): at most 99999.9 grams with one decimal place.
+ProductNutrientGrams = Annotated[Decimal, Field(ge=Decimal("0"), max_digits=6, decimal_places=1)]
 
 MAX_PRODUCT_IMAGES = 8
 
@@ -174,6 +178,10 @@ class ProductCreate(BaseModel):
     serving_size: OptionalLocalizedText = Field(default_factory=OptionalLocalizedText)
     readiness_time_minutes: ReadinessTimeMinutes | None = None
     price: ProductPrice
+    calories_kcal: ProductCaloriesKcal | None = None
+    protein_g: ProductNutrientGrams | None = None
+    carbs_g: ProductNutrientGrams | None = None
+    fat_g: ProductNutrientGrams | None = None
     allergens: LocalizedWords = Field(default_factory=LocalizedWords)
     allergen_information: OptionalLocalizedText = Field(default_factory=OptionalLocalizedText)
     storage_delivery: OptionalLocalizedText = Field(default_factory=OptionalLocalizedText)
@@ -204,6 +212,10 @@ class ProductUpdate(BaseModel):
     serving_size: OptionalLocalizedText | None = None
     readiness_time_minutes: ReadinessTimeMinutes | None = None
     price: ProductPrice | None = None
+    calories_kcal: ProductCaloriesKcal | None = None
+    protein_g: ProductNutrientGrams | None = None
+    carbs_g: ProductNutrientGrams | None = None
+    fat_g: ProductNutrientGrams | None = None
     allergens: LocalizedWords | None = None
     allergen_information: OptionalLocalizedText | None = None
     storage_delivery: OptionalLocalizedText | None = None
@@ -235,6 +247,11 @@ class ProductUpdate(BaseModel):
         return self
 
 
+class ProductIngredient(BaseModel):
+    id: UUID
+    name: LocalizedIngredientName
+
+
 class ProductRead(BaseModel):
     id: UUID
     slug: str | None
@@ -243,14 +260,23 @@ class ProductRead(BaseModel):
     images: list[ProductImage]
     category_ids: list[UUID]
     ingredient_ids: list[UUID] = Field(default_factory=list)
+    # Loaded with the product row for public responses; not part of the admin payload.
+    ingredients: list[ProductIngredient] = Field(default_factory=list, exclude=True)
     image_tags: LocalizedWords
     text_tags: LocalizedWords
     serving_size: OptionalLocalizedText
     readiness_time_minutes: int | None
     price: Decimal
+    calories_kcal: int | None
+    protein_g: Decimal | None
+    carbs_g: Decimal | None
+    fat_g: Decimal | None
     allergens: LocalizedWords
     allergen_information: OptionalLocalizedText
     storage_delivery: OptionalLocalizedText
+    # Published reviews only; rating_average is None when the product has none.
+    rating_average: float | None = None
+    review_count: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -266,14 +292,22 @@ class PublicProductRead(BaseModel):
     description: str
     images: list[ProductImage]
     category_ids: list[UUID]
+    ingredients: list[PublicIngredientRead] = Field(default_factory=list)
     user_blacklisted_ingredients_matches: list[PublicIngredientRead] = Field(default_factory=list)
     image_tags: list[str]
     text_tags: list[str]
     serving_size: str | None
     readiness_time_minutes: int | None
     price: Decimal
+    calories_kcal: int | None
+    protein_g: Decimal | None
+    carbs_g: Decimal | None
+    fat_g: Decimal | None
     allergens: list[str]
     allergen_information: str | None
     storage_delivery: str | None
+    # Published reviews only; rating_average is None when the product has none.
+    rating_average: float | None = None
+    review_count: int = 0
     created_at: datetime
     updated_at: datetime

@@ -13,6 +13,10 @@ class SubscriptionPlanDeleteConflictError(Exception):
     pass
 
 
+class SubscriptionPlanSampleProductNotFoundError(Exception):
+    pass
+
+
 class UserSubscriptionNotFoundError(Exception):
     pass
 

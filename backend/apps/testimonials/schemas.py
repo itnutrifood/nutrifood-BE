@@ -38,6 +38,7 @@ class TestimonialCreate(BaseModel):
     rating: Rating
     status: TestimonialStatus = TestimonialStatus.ACTIVE
     sort_order: SortOrder = 0
+    subscription_plan_id: UUID | None = None
 
 
 class TestimonialUpdate(BaseModel):
@@ -51,13 +52,14 @@ class TestimonialUpdate(BaseModel):
     rating: Rating | None = None
     status: TestimonialStatus | None = None
     sort_order: SortOrder | None = None
+    subscription_plan_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_patch(self) -> Self:
         if not self.model_fields_set:
             raise ValueError("At least one field must be provided")
 
-        nullable_fields = {"photo_url"}
+        nullable_fields = {"photo_url", "subscription_plan_id"}
         for field_name in self.model_fields_set - nullable_fields:
             if getattr(self, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null")
@@ -75,6 +77,7 @@ class TestimonialRead(BaseModel):
     rating: int
     status: TestimonialStatus
     sort_order: int
+    subscription_plan_id: UUID | None
     created_at: datetime
     updated_at: datetime
 
@@ -92,5 +95,6 @@ class PublicTestimonialRead(BaseModel):
     review: str
     rating: int
     sort_order: int
+    subscription_plan_id: UUID | None
     created_at: datetime
     updated_at: datetime

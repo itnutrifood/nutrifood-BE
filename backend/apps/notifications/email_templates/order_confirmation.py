@@ -197,6 +197,21 @@ def _render_order_email(
             f"{escape(line_total)}</td></tr>"
         )
     items_text = "\n".join(item_lines)
+    # The discount line appears only on orders placed with a promo code.
+    discount_label: str | None = None
+    discount_amount = ""
+    if order.discount_amount > 0:
+        discount_label = (
+            f"{t('discount')} ({order.promo_code})" if order.promo_code else t("discount")
+        )
+        discount_amount = f"-{_money(order.discount_amount, order.currency)}"
+    discount_text = f"{discount_label}: {discount_amount}\n" if discount_label else ""
+    discount_html = (
+        f'<tr><td style="padding:5px 0;color:#4a5565">{escape(discount_label)}</td>'
+        f'<td align="right" style="color:#56973b">{escape(discount_amount)}</td></tr>'
+        if discount_label
+        else ""
+    )
     delivery_text = f"{t('requested_delivery')}: {delivery_at}\n" if delivery_at else ""
     notes_text = f"{t('delivery_notes')}: {order.delivery_notes}\n" if order.delivery_notes else ""
     plain_text = (
@@ -205,6 +220,7 @@ def _render_order_email(
         f"{t('placed')}: {placed_at}\n\n"
         f"{t('items')}\n{items_text}\n\n"
         f"{t('subtotal')}: {_money(order.subtotal, order.currency)}\n"
+        f"{discount_text}"
         f"{t('delivery')}: {_money(order.delivery_fee, order.currency)}\n"
         f"{t('total')}: {_money(order.total, order.currency)}\n\n"
         f"{t('deliver_to')}: {address}\n"
@@ -259,6 +275,7 @@ def _render_order_email(
         placed_at=escape(placed_at),
         rows="".join(item_rows),
         subtotal=escape(_money(order.subtotal, order.currency)),
+        discount_html=discount_html,
         delivery_fee=escape(_money(order.delivery_fee, order.currency)),
         total=escape(_money(order.total, order.currency)),
         address=escape(address),

@@ -30,6 +30,11 @@ def user_record(
         "last_name": "Doe",
         "email": USER_EMAIL,
         "registration_provider": registration_provider,
+        "phone": None,
+        "birth_date": None,
+        "gender": None,
+        "fitness_goal": None,
+        "avatar_url": None,
         "is_active": is_active,
         "created_at": CREATED_AT,
         "updated_at": CREATED_AT,
@@ -185,10 +190,34 @@ def test_firebase_password_token_authorizes_existing_user(monkeypatch: Any) -> N
         "last_name": "Doe",
         "email": USER_EMAIL,
         "registration_provider": "password",
+        "phone": None,
+        "birth_date": None,
+        "gender": None,
+        "fitness_goal": None,
+        "avatar_url": None,
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
     }
     assert service.verified_token == "firebase-id-token"
+
+
+def test_authenticated_user_includes_stored_avatar_url(monkeypatch: Any) -> None:
+    avatar_url = f"https://assets.example.test/users/{USER_ID}/avatars/avatar-id.png"
+    record = user_record()
+    record["avatar_url"] = avatar_url
+    app, _ = configure_test_app(monkeypatch, FirebaseAuthPool(record=record))
+
+    try:
+        with TestClient(app) as client:
+            response = client.get(
+                "/api/v1/accounts/me",
+                headers={"Authorization": "Bearer firebase-id-token"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["avatar_url"] == avatar_url
 
 
 def test_firebase_google_token_creates_local_user(monkeypatch: Any) -> None:

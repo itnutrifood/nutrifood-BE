@@ -2,8 +2,10 @@ import logging
 from uuid import UUID
 
 import asyncpg
+import sentry_sdk
 
 from backend.apps.common.enums import OrderStatus, PaymentMethod
+from backend.apps.notifications.tasks import notify_order_status_changed
 from backend.apps.orders import repository
 from backend.apps.orders.schemas import OrderListResponse, OrderRead
 from backend.apps.orders.tasks import send_order_status_email
@@ -63,5 +65,14 @@ async def update_admin_order_status(
         try:
             send_order_status_email.delay(str(order_id), status.value)
         except Exception:
+            sentry_sdk.capture_exception()
             logger.exception("Could not enqueue order status email order_id=%s", order_id)
+        try:
+            notify_order_status_changed.delay(str(order_id), status.value)
+        except Exception:
+            sentry_sdk.capture_exception()
+            logger.exception(
+                "Could not enqueue order status notification order_id=%s",
+                order_id,
+            )
     return order

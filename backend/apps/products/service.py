@@ -368,6 +368,20 @@ async def _public_products_with_matches(
     ]
 
 
+def _public_ingredients(
+    product: ProductRead,
+    language: LanguageCode,
+) -> list[PublicIngredientRead]:
+    ingredients = [
+        PublicIngredientRead(
+            id=ingredient.id,
+            name=required_localized_text(ingredient.name.to_db(), language),
+        )
+        for ingredient in product.ingredients
+    ]
+    return sorted(ingredients, key=lambda ingredient: (ingredient.name.casefold(), ingredient.id))
+
+
 def to_public_product(
     product: ProductRead,
     language: LanguageCode,
@@ -380,15 +394,22 @@ def to_public_product(
         description=required_localized_text(product.description.to_db(), language),
         images=product.images,
         category_ids=product.category_ids,
+        ingredients=_public_ingredients(product, language),
         user_blacklisted_ingredients_matches=matches or [],
         image_tags=localized_items(product.image_tags.to_db(), language),
         text_tags=localized_items(product.text_tags.to_db(), language),
         serving_size=localized_text(product.serving_size.to_db(), language),
         readiness_time_minutes=product.readiness_time_minutes,
         price=product.price,
+        calories_kcal=product.calories_kcal,
+        protein_g=product.protein_g,
+        carbs_g=product.carbs_g,
+        fat_g=product.fat_g,
         allergens=localized_items(product.allergens.to_db(), language),
         allergen_information=localized_text(product.allergen_information.to_db(), language),
         storage_delivery=localized_text(product.storage_delivery.to_db(), language),
+        rating_average=product.rating_average,
+        review_count=product.review_count,
         created_at=product.created_at,
         updated_at=product.updated_at,
     )

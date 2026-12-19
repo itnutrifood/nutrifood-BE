@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
@@ -19,8 +20,12 @@ from backend.apps.common.pagination import (
 from backend.apps.subscriptions import repository
 from backend.apps.subscriptions.exceptions import SubscriptionPlanNotFoundError
 from backend.apps.subscriptions.schemas import (
+    PublicSubscriptionPlanDailyScheduleEntry,
     PublicSubscriptionPlanRead,
+    PublicSubscriptionPlanSampleMeal,
+    SubscriptionPlanDailyScheduleEntry,
     SubscriptionPlanRead,
+    SubscriptionPlanSampleMealRecord,
     UserSubscriptionRead,
     UserSubscriptionRecord,
 )
@@ -107,11 +112,20 @@ async def list_public_subscription_plans(
         if len(subscription_plans) > limit
         else None
     )
+    page_subscription_plans = subscription_plans[:limit]
+    sample_meals = await repository.list_subscription_plan_sample_meals(
+        pool,
+        [subscription_plan.id for subscription_plan in page_subscription_plans],
+    )
 
     return CursorPage(
         items=[
-            _public_subscription_plan(subscription_plan, language)
-            for subscription_plan in subscription_plans[:limit]
+            _public_subscription_plan(
+                subscription_plan,
+                language,
+                sample_meals.get(subscription_plan.id, []),
+            )
+            for subscription_plan in page_subscription_plans
         ],
         limit=limit,
         next_cursor=next_cursor,
@@ -127,7 +141,7 @@ async def get_public_subscription_plan(
         pool,
         subscription_plan_id,
     )
-    return _public_subscription_plan(subscription_plan, language)
+    return await _public_subscription_plan_with_sample_meals(pool, subscription_plan, language)
 
 
 async def get_current_user_subscription(
@@ -176,15 +190,70 @@ async def _user_subscription(
         activation_source=subscription.activation_source,
         started_at=subscription.started_at,
         cancelled_at=subscription.cancelled_at,
-        plan=_public_subscription_plan(subscription_plan, language),
+        plan=await _public_subscription_plan_with_sample_meals(
+            pool,
+            subscription_plan,
+            language,
+        ),
         created_at=subscription.created_at,
         updated_at=subscription.updated_at,
     )
 
 
+async def _public_subscription_plan_with_sample_meals(
+    pool: asyncpg.Pool,
+    subscription_plan: SubscriptionPlanRead,
+    language: LanguageCode,
+) -> PublicSubscriptionPlanRead:
+    sample_meals = await repository.list_subscription_plan_sample_meals(
+        pool,
+        [subscription_plan.id],
+    )
+    return _public_subscription_plan(
+        subscription_plan,
+        language,
+        sample_meals.get(subscription_plan.id, []),
+    )
+
+
+def _public_sample_meal(
+    sample_meal: SubscriptionPlanSampleMealRecord,
+    language: LanguageCode,
+) -> PublicSubscriptionPlanSampleMeal:
+    return PublicSubscriptionPlanSampleMeal(
+        id=sample_meal.id,
+        slug=sample_meal.slug,
+        title=required_localized_text(sample_meal.title, language),
+        image_url=sample_meal.image_url,
+        price=sample_meal.price,
+    )
+
+
+def _public_daily_schedule_entry(
+    entry: SubscriptionPlanDailyScheduleEntry,
+    language: LanguageCode,
+) -> PublicSubscriptionPlanDailyScheduleEntry:
+    return PublicSubscriptionPlanDailyScheduleEntry(
+        time=entry.time,
+        label=required_localized_text(entry.label.to_db(), language),
+        meal_name=(
+            localized_text(entry.meal_name.to_db(), language)
+            if entry.meal_name is not None
+            else None
+        ),
+        calories_kcal=entry.calories_kcal,
+    )
+
+
+def _daily_calories_total(entries: Sequence[SubscriptionPlanDailyScheduleEntry]) -> int | None:
+    calories = [entry.calories_kcal for entry in entries if entry.calories_kcal is not None]
+    return sum(calories) if calories else None
+
+
 def _public_subscription_plan(
     subscription_plan: SubscriptionPlanRead,
     language: LanguageCode,
+    sample_meals: Sequence[SubscriptionPlanSampleMealRecord],
 ) -> PublicSubscriptionPlanRead:
     return PublicSubscriptionPlanRead(
         id=subscription_plan.id,
@@ -200,6 +269,17 @@ def _public_subscription_plan(
         status=subscription_plan.status,
         sort_order=subscription_plan.sort_order,
         additional_info=localized_items(subscription_plan.additional_info.to_db(), language),
+        tagline=localized_text(subscription_plan.tagline.to_db(), language),
+        highlights=localized_items(subscription_plan.highlights.to_db(), language),
+        perks=localized_items(subscription_plan.perks.to_db(), language),
+        badge=subscription_plan.badge,
+        image_url=subscription_plan.image_url,
+        sample_meals=[_public_sample_meal(sample_meal, language) for sample_meal in sample_meals],
+        daily_schedule=[
+            _public_daily_schedule_entry(entry, language)
+            for entry in subscription_plan.daily_schedule
+        ],
+        daily_calories_total=_daily_calories_total(subscription_plan.daily_schedule),
         created_at=subscription_plan.created_at,
         updated_at=subscription_plan.updated_at,
     )

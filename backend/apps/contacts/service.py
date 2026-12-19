@@ -4,6 +4,7 @@ import asyncpg
 
 from backend.apps.common.enums import ContactMessageStatus
 from backend.apps.contacts import repository
+from backend.apps.contacts.enums import ContactMessageTopic
 from backend.apps.contacts.exceptions import (
     ContactMessageNotFoundError as ContactMessageNotFoundError,
 )
@@ -30,8 +31,15 @@ async def list_contact_messages(
     status_filter: ContactMessageStatus | None,
     page: int,
     limit: int,
+    topic_filter: ContactMessageTopic | None = None,
 ) -> ContactMessageListResponse:
-    return await repository.list_contact_messages(pool, status_filter, page, limit)
+    return await repository.list_contact_messages(
+        pool,
+        status_filter,
+        page,
+        limit,
+        topic_filter=topic_filter,
+    )
 
 
 async def update_contact_message_status(

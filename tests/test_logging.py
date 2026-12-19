@@ -1,15 +1,19 @@
 import gzip
+import json
 import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from backend.config.logging import (
-    LOG_FORMAT,
-    UTCFormatter,
+    JSONFormatter,
     configure_logging,
     create_daily_file_handler,
+    request_id_context,
+    task_id_context,
 )
 from backend.config.settings import Settings
 
@@ -22,7 +26,7 @@ def test_daily_handler_rotates_and_compresses_the_previous_file(tmp_path: Path) 
         log_retention_days=17,
     )
     handler = create_daily_file_handler(settings)
-    handler.setFormatter(UTCFormatter(LOG_FORMAT))
+    handler.setFormatter(JSONFormatter("rollover", "test"))
     logger = logging.Logger("test.rollover", level=logging.INFO)
     logger.addHandler(handler)
 
@@ -79,7 +83,36 @@ logging.shutdown()
     assert contents.count("root-marker") == 1
     assert contents.count("access-marker") == 1
     assert contents.count("task-marker") == 1
-    assert "Z INFO pid=" in contents
+    records = [json.loads(line) for line in contents.splitlines()]
+    assert all(record["timestamp"].endswith("Z") for record in records)
+    assert all(record["component"] == "integration" for record in records)
+    assert all(record["level"] == "INFO" for record in records)
+
+
+def test_json_logs_include_request_and_task_context_without_leaking_between_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "backend.config.logging.sentry_sdk.get_current_span",
+        lambda: SimpleNamespace(trace_id="trace-789", span_id="span-abc"),
+    )
+    formatter = JSONFormatter("api", "test")
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "message", (), None)
+    request_token = request_id_context.set("request-123")
+    task_token = task_id_context.set("task-456")
+    try:
+        logged = json.loads(formatter.format(record))
+    finally:
+        request_id_context.reset(request_token)
+        task_id_context.reset(task_token)
+
+    assert logged["request_id"] == "request-123"
+    assert logged["task_id"] == "task-456"
+    assert logged["trace_id"] == "trace-789"
+    assert logged["span_id"] == "span-abc"
+    after = json.loads(formatter.format(record))
+    assert "request_id" not in after
+    assert "task_id" not in after
 
 
 def test_multiple_processes_can_write_to_the_same_component_file(tmp_path: Path) -> None:

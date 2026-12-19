@@ -14,6 +14,22 @@ NEXT_PRODUCT_ID = UUID("10000000-0000-0000-0000-000000000002")
 CATEGORY_ID = UUID("00000000-0000-0000-0000-000000000001")
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
+INGREDIENT_ID = UUID("20000000-0000-0000-0000-000000000001")
+PRODUCT_DETAILS: dict[str, object] = {
+    "calories_kcal": 420,
+    "protein_g": Decimal("28.0"),
+    "carbs_g": Decimal("45.5"),
+    "fat_g": Decimal("12.0"),
+    "ingredients": json.dumps(
+        [
+            {
+                "id": str(INGREDIENT_ID),
+                "name": {"HY-AM": "Սպանախ", "EN-US": "Spinach", "RU-RU": "Шпинат"},
+            }
+        ]
+    ),
+}
+
 
 class DummyPool:
     async def close(self) -> None:
@@ -91,7 +107,7 @@ class CartPool:
         assert "ORDER BY ci.created_at DESC, ci.product_id DESC" in query
         assert args == (USER_ID,)
         return [
-            product_record(PRODUCT_ID, 2),
+            {**product_record(PRODUCT_ID, 2), **PRODUCT_DETAILS},
             product_record(NEXT_PRODUCT_ID, 1),
         ]
 
@@ -144,6 +160,13 @@ def test_read_cart_returns_localized_products_and_totals(monkeypatch: Any) -> No
     assert payload["items"][0]["quantity"] == 2
     assert payload["items"][0]["line_total"] == "25.98"
     assert payload["items"][0]["product"]["title"] == "Mediterranean Bowl"
+    assert payload["items"][0]["product"]["ingredients"] == [
+        {"id": str(INGREDIENT_ID), "name": "Spinach"}
+    ]
+    assert payload["items"][0]["product"]["calories_kcal"] == 420
+    assert payload["items"][0]["product"]["protein_g"] == "28.0"
+    assert payload["items"][1]["product"]["ingredients"] == []
+    assert payload["items"][1]["product"]["fat_g"] is None
 
 
 def test_set_cart_item_is_idempotent(monkeypatch: Any) -> None:

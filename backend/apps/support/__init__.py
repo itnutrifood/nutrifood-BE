@@ -1,1 +1,1 @@
-"""Contact forms and customer requests."""
+"""Help & Support contact details."""

@@ -44,6 +44,7 @@ from backend.apps.ingredients.exceptions import (
     IngredientNotFoundError,
 )
 from backend.apps.notifications.exceptions import FcmRegistrationNotFoundError
+from backend.apps.notifications.inbox.exceptions import UserNotificationNotFoundError
 from backend.apps.open_positions.exceptions import OpenPositionNotFoundError
 from backend.apps.orders.exceptions import OrderNotFoundError
 from backend.apps.products.exceptions import (
@@ -52,11 +53,25 @@ from backend.apps.products.exceptions import (
     ProductIngredientNotFoundError,
     ProductNotFoundError,
 )
+from backend.apps.promotions.exceptions import (
+    DuplicatePromoCodeError,
+    EmptyCartPromoCodeError,
+    InvalidPromoCodeSettingsError,
+    PromoCodeDeleteConflictError,
+    PromoCodeNotFoundError,
+    PromoCodeRejectedError,
+    UnknownPromoCodeError,
+)
+from backend.apps.reviews.exceptions import (
+    ProductReviewNotEligibleError,
+    ProductReviewNotFoundError,
+)
 from backend.apps.subscriptions.exceptions import (
     ActiveSubscriptionConflictError,
     DuplicateSubscriptionPlanSlugError,
     SubscriptionPlanDeleteConflictError,
     SubscriptionPlanNotFoundError,
+    SubscriptionPlanSampleProductNotFoundError,
     UserSubscriptionNotFoundError,
 )
 from backend.apps.testimonials.exceptions import TestimonialNotFoundError
@@ -117,6 +132,15 @@ DOMAIN_EXCEPTION_TYPES: tuple[type[Exception], ...] = (
     AssetStorageUnavailableError,
     AssetUploadNotFoundError,
     InvalidAssetUploadError,
+    PromoCodeNotFoundError,
+    DuplicatePromoCodeError,
+    PromoCodeDeleteConflictError,
+    InvalidPromoCodeSettingsError,
+    PromoCodeRejectedError,
+    SubscriptionPlanSampleProductNotFoundError,
+    UserNotificationNotFoundError,
+    ProductReviewNotFoundError,
+    ProductReviewNotEligibleError,
 )
 
 
@@ -289,6 +313,36 @@ async def domain_exception_handler(_request: Request, exc: Exception) -> JSONRes
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={"detail": exc.detail},
         )
+    if isinstance(exc, PromoCodeNotFoundError):
+        return _not_found("Promo code not found")
+    if isinstance(exc, DuplicatePromoCodeError):
+        return _conflict("Promo code already exists")
+    if isinstance(exc, PromoCodeDeleteConflictError):
+        return _conflict("Promo code has been used in orders; deactivate it instead")
+    if isinstance(exc, InvalidPromoCodeSettingsError):
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": exc.detail},
+        )
+    if isinstance(exc, PromoCodeRejectedError):
+        if isinstance(exc, UnknownPromoCodeError):
+            promo_status = status.HTTP_404_NOT_FOUND
+        elif isinstance(exc, EmptyCartPromoCodeError):
+            promo_status = status.HTTP_409_CONFLICT
+        else:
+            promo_status = status.HTTP_422_UNPROCESSABLE_CONTENT
+        return JSONResponse(status_code=promo_status, content={"detail": exc.detail()})
+    if isinstance(exc, SubscriptionPlanSampleProductNotFoundError):
+        return _not_found("Subscription plan sample product not found")
+    if isinstance(exc, UserNotificationNotFoundError):
+        return _not_found("Notification not found")
+    if isinstance(exc, ProductReviewNotFoundError):
+        return _not_found("Review not found")
+    if isinstance(exc, ProductReviewNotEligibleError):
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
 
     raise exc
 
@@ -296,3 +350,14 @@ async def domain_exception_handler(_request: Request, exc: Exception) -> JSONRes
 def register_exception_handlers(app: FastAPI) -> None:
     for exception_type in DOMAIN_EXCEPTION_TYPES:
         app.add_exception_handler(exception_type, domain_exception_handler)
+    app.add_exception_handler(Exception, unhandled_exception_handler)
+
+
+async def unhandled_exception_handler(request: Request, _exc: Exception) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    headers = {"X-Request-ID": request_id} if isinstance(request_id, str) else None
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "Internal server error"},
+        headers=headers,
+    )

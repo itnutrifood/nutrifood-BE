@@ -1,6 +1,7 @@
 """Compatibility exports for contact-message administration."""
 
 from backend.apps.contacts.admin_routers import router
+from backend.apps.contacts.enums import ContactMessageTopic
 from backend.apps.contacts.exceptions import ContactMessageNotFoundError
 from backend.apps.contacts.schemas import (
     ContactMessageListResponse,
@@ -19,6 +20,7 @@ __all__ = [
     "ContactMessageNotFoundError",
     "ContactMessageRead",
     "ContactMessageStatusUpdate",
+    "ContactMessageTopic",
     "DbPool",
     "get_contact_message",
     "list_contact_messages",

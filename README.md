@@ -170,7 +170,14 @@ only installs their definitions and restarts them on the target server.
 ## Application logs
 
 The API, Celery worker, and Celery Beat write to both the container console and
-daily files. Compose persists the files in the `application-logs` volume at
+daily JSON log files. Each entry includes UTC time, component, environment, level,
+process ID, logger name, and message. Request logs also include the route template,
+status, duration, and a generated request ID returned in `X-Request-ID`. Celery
+task logs include the task ID; logs emitted inside a Sentry trace include its trace
+and span IDs. Successful `/health` requests are omitted to reduce noise. Uvicorn's
+access log is disabled because the application request log avoids query strings.
+
+Compose persists the files in the `application-logs` volume at
 `/var/log/nutrifood` and keeps separate `api.log`, `celery-worker.log`, and
 `celery-beat.log` streams. Files rotate at UTC midnight by default, completed
 days are gzip-compressed, and the oldest archives are deleted after the configured
@@ -197,6 +204,51 @@ docker compose exec api tail -f /var/log/nutrifood/api.log
 `docker compose down` preserves the log volume. `docker compose down -v` removes
 it together with the other named volumes. Do not log credentials, authorization
 headers, request bodies, or presigned asset URLs.
+
+### Sentry
+
+Add `SENTRY_DSN` to the server `.env` to enable error reporting for the API and
+Celery workers. An empty DSN disables Sentry. Set `SENTRY_RELEASE` to the deployed
+commit SHA when available, and adjust `SENTRY_TRACES_SAMPLE_RATE` (default `0.1`)
+after checking span usage. Set `ENVIRONMENT=production` and `DEBUG=false` on the
+production server. The SDK omits request bodies, headers, cookies, local
+variables, and HTTP URL query strings from events. HTTPX auto instrumentation is
+disabled because the Yandex Geocoder API key is sent as a query parameter. Errors
+that prevent enqueueing an order email are reported explicitly even when the API
+request succeeds.
+
+### Grafana Cloud Logs
+
+`deploy/alloy/nutrifood.alloy.example` tails the application JSON files on a
+Supervisor host and sends them to Grafana Cloud Loki. Install Grafana Alloy on the
+host and set these variables in its service environment:
+
+```sh
+NUTRIFOOD_LOG_DIRECTORY=/absolute/path/to/project/logs
+GRAFANA_CLOUD_LOKI_URL=https://<loki-host-from-grafana>/loki/api/v1/push
+GRAFANA_CLOUD_LOKI_USER=<logs-instance-id>
+GRAFANA_CLOUD_API_KEY=<logs-write-token>
+```
+
+The same variable names are listed in `.env.example` as a template. In the
+Grafana Cloud Portal, open the stack, then **Loki → Details** to copy its User ID
+and Loki URL. Use the full push URL ending in `/loki/api/v1/push` from the
+send-data snippet for `GRAFANA_CLOUD_LOKI_URL`. Generate a write token in the
+**Sending data to Grafana Cloud** section, or create a stack-scoped access
+policy with `logs:write`.
+
+The token is shown only once. `NUTRIFOOD_LOG_DIRECTORY` comes from the host, not
+Grafana. These variables must be available to the Alloy service, not just the
+Python application's `.env` file.
+
+The log directory must match `LOG_DIRECTORY` in the application `.env`, and the
+Alloy process needs read access to its files. Keep the Grafana token in the host's
+secret environment file, outside the repository. Copy the Alloy example to the
+host's Alloy config path and validate it with `alloy validate <config-path>` before
+starting Alloy. Ship only the application files: Supervisor stdout files contain
+the same records. In Grafana, filter on `job="nutrifood"`, then on the low-cardinality
+`component` and `level` labels; use `| json` to search `request_id`, `trace_id`, or
+`task_id` within log entries.
 
 ## User authentication
 

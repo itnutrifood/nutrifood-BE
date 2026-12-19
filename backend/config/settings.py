@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_retention_days: int = Field(default=30, ge=1, le=3650)
     log_rotation_utc: bool = True
+    sentry_dsn: str = ""
+    sentry_traces_sample_rate: float = Field(default=0.1, ge=0, le=1)
+    sentry_release: str | None = None
 
     postgres_db: str = "nutrifood"
     postgres_user: str = "nutrifood"
@@ -61,8 +64,13 @@ class Settings(BaseSettings):
     firebase_require_verified_email: bool = True
     firebase_allowed_sign_in_providers: frozenset[str] = frozenset({"password", "google.com"})
     fcm_registration_stale_days: int = Field(default=30, ge=1)
+    push_order_notifications_enabled: bool = False
 
     sendgrid_api_key: str = ""
+
+    support_phone: str | None = None
+    support_email: str | None = None
+    support_hours: str | None = None
 
     r2_endpoint_url: str = ""
     r2_access_key_id: str = ""

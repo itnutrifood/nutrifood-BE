@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 PRODUCT_ID = UUID("10000000-0000-0000-0000-000000000001")
 CATEGORY_ID = UUID("20000000-0000-0000-0000-000000000001")
+NEXT_CATEGORY_ID = UUID("20000000-0000-0000-0000-000000000002")
 INGREDIENT_ID = UUID("30000000-0000-0000-0000-000000000001")
 ADMIN_ID = UUID("40000000-0000-0000-0000-000000000001")
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -100,8 +102,10 @@ def product_record(
     allergen_information: str | None = None,
     storage_delivery: str | None = None,
     category_ids: list[UUID] | None = None,
+    nutrition: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     return {
+        **(nutrition or {}),
         "id": product_id,
         "slug": slug,
         "title": title or json.dumps(localized_text("Mediterranean Bowl")),
@@ -160,6 +164,41 @@ class CreateProductPool:
             allergens=str(args[9]),
             allergen_information=str(args[10]),
             storage_delivery=str(args[11]),
+            nutrition={
+                "calories_kcal": args[12],
+                "protein_g": args[13],
+                "carbs_g": args[14],
+                "fat_g": args[15],
+            },
+        )
+
+
+class NutritionUpdatePool:
+    def __init__(self) -> None:
+        self.update_query: str | None = None
+        self.update_args: tuple[object, ...] | None = None
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        if "SELECT id FROM categories" not in query:
+            raise AssertionError(f"Unexpected query: {query}")
+        assert args == ([NEXT_CATEGORY_ID],)
+        return [{"id": NEXT_CATEGORY_ID}]
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
+        if "UPDATE products" not in query:
+            raise AssertionError(f"Unexpected query: {query}")
+
+        self.update_query = query
+        self.update_args = args
+        # Simulates the final SELECT: product_categories still shows the pre-update rows.
+        return product_record(
+            category_ids=[CATEGORY_ID],
+            nutrition={
+                "calories_kcal": None,
+                "protein_g": None,
+                "carbs_g": Decimal("50.5"),
+                "fat_g": Decimal("12.0"),
+            },
         )
 
 
@@ -281,6 +320,135 @@ def test_admin_can_create_product(monkeypatch: Any) -> None:
         }
     ]
     assert json.loads(str(pool.insert_args[4])) == localized_words("High Protein")
+
+
+def test_admin_can_create_product_with_nutrition(monkeypatch: Any) -> None:
+    pool = CreateProductPool()
+    app = configure_test_app(monkeypatch, pool)
+    payload = product_payload()
+    payload.update({"calories_kcal": 420, "protein_g": "28.0", "carbs_g": 45.5, "fat_g": "12"})
+
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/admin/products", json=payload)
+            without_nutrition = client.post("/api/v1/admin/products", json=product_payload())
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 201
+    assert response.json()["calories_kcal"] == 420
+    assert response.json()["protein_g"] == "28.0"
+    assert response.json()["carbs_g"] == "45.5"
+    assert response.json()["fat_g"] == "12"
+    # Public-only ingredient details stay out of the admin payload.
+    assert "ingredients" not in response.json()
+
+    assert without_nutrition.status_code == 201
+    assert pool.insert_args is not None
+    assert pool.insert_args[12:16] == (None, None, None, None)
+    assert without_nutrition.json()["calories_kcal"] is None
+    assert without_nutrition.json()["protein_g"] is None
+
+
+def test_admin_create_product_inserts_nutrition_columns(monkeypatch: Any) -> None:
+    pool = ProductIngredientsPool()
+    app = configure_test_app(monkeypatch, pool)
+    payload = product_payload()
+    payload.update(
+        {
+            "calories_kcal": 420,
+            "protein_g": "28.0",
+            "carbs_g": 45.5,
+            "fat_g": "12.0",
+            "ingredient_ids": [str(INGREDIENT_ID)],
+        }
+    )
+
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/v1/admin/products", json=payload)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 201
+    assert pool.write_query is not None
+    assert "calories_kcal" in pool.write_query and "$16" in pool.write_query
+    assert "unnest($17::uuid[]) AS category_id" in pool.write_query
+    assert "unnest($18::uuid[]) AS ingredient_id" in pool.write_query
+    assert pool.write_args is not None
+    assert pool.write_args[12:] == (
+        420,
+        Decimal("28.0"),
+        Decimal("45.5"),
+        Decimal("12.0"),
+        [CATEGORY_ID],
+        [INGREDIENT_ID],
+    )
+
+
+def test_admin_can_update_and_clear_product_nutrition(monkeypatch: Any) -> None:
+    pool = NutritionUpdatePool()
+    app = configure_test_app(monkeypatch, pool)
+
+    try:
+        with TestClient(app) as client:
+            response = client.patch(
+                f"/api/v1/admin/products/{PRODUCT_ID}",
+                json={
+                    "calories_kcal": None,
+                    "protein_g": None,
+                    "carbs_g": "50.5",
+                    "category_ids": [str(NEXT_CATEGORY_ID)],
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["calories_kcal"] is None
+    assert response.json()["protein_g"] is None
+    assert response.json()["carbs_g"] == "50.5"
+    assert response.json()["fat_g"] == "12.0"
+    # Category links written in the same statement are returned from the payload.
+    assert response.json()["category_ids"] == [str(NEXT_CATEGORY_ID)]
+    assert pool.update_args == (PRODUCT_ID, None, None, Decimal("50.5"), [NEXT_CATEGORY_ID])
+    assert pool.update_query is not None
+    assert "calories_kcal = $2, protein_g = $3, carbs_g = $4" in pool.update_query
+    # The response must come from the UPDATE's RETURNING row, not the pre-update snapshot.
+    assert "RETURNING *" in pool.update_query
+    assert "FROM selected_product AS p" in pool.update_query
+    assert "FROM products AS p" not in pool.update_query
+
+
+def test_admin_product_rejects_invalid_nutrition(monkeypatch: Any) -> None:
+    invalid_values: list[dict[str, object]] = [
+        {"calories_kcal": -1},
+        {"calories_kcal": 10_001},
+        {"calories_kcal": 1.5},
+        {"protein_g": "-0.1"},
+        {"carbs_g": -5},
+        {"fat_g": "12.25"},
+        {"fat_g": "100000"},
+    ]
+    pool = ProductIngredientsPool()
+    app = configure_test_app(monkeypatch, pool)
+
+    try:
+        with TestClient(app) as client:
+            create_responses = [
+                client.post("/api/v1/admin/products", json={**product_payload(), **values})
+                for values in invalid_values
+            ]
+            update_responses = [
+                client.patch(f"/api/v1/admin/products/{PRODUCT_ID}", json=values)
+                for values in invalid_values
+            ]
+    finally:
+        app.dependency_overrides.clear()
+
+    assert [response.status_code for response in create_responses] == [422] * len(invalid_values)
+    assert [response.status_code for response in update_responses] == [422] * len(invalid_values)
+    assert pool.write_query is None
 
 
 def test_admin_product_ingredients_are_inserted_and_replaced(monkeypatch: Any) -> None:

@@ -19,12 +19,30 @@ MediaType = Annotated[
 
 class AssetPurpose(StrEnum):
     PRODUCT_IMAGE = "product_image"
+    SUBSCRIPTION_PLAN_IMAGE = "subscription_plan_image"
+    USER_AVATAR = "user_avatar"
+
+
+class AdminAssetPurpose(StrEnum):
+    """Purposes uploadable through the admin asset API; owner-scoped purposes are excluded."""
+
+    PRODUCT_IMAGE = AssetPurpose.PRODUCT_IMAGE.value
+    SUBSCRIPTION_PLAN_IMAGE = AssetPurpose.SUBSCRIPTION_PLAN_IMAGE.value
 
 
 class AssetUploadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    purpose: AssetPurpose
+    purpose: AdminAssetPurpose
+    content_type: MediaType
+    size_bytes: int = Field(ge=1)
+
+
+class AssetUploadDescriptor(BaseModel):
+    """Upload descriptor for endpoints whose asset purpose is implied by the route."""
+
+    model_config = ConfigDict(extra="forbid")
+
     content_type: MediaType
     size_bytes: int = Field(ge=1)
 
@@ -41,7 +59,7 @@ class AssetUploadCreated(BaseModel):
 class AssetUploadCompletion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    purpose: AssetPurpose
+    purpose: AdminAssetPurpose
     content_type: MediaType
     size_bytes: int = Field(ge=1)
 

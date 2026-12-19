@@ -1,0 +1,39 @@
+// Set NUTRIFOOD_LOG_DIRECTORY to the absolute directory used by LOG_DIRECTORY.
+// Run one Alloy instance on the Supervisor host; do not also ship Supervisor's
+// stdout copies of these same application logs.
+loki.source.file "nutrifood" {
+  targets = [{
+    "__path__" = sys.env("NUTRIFOOD_LOG_DIRECTORY") + "/*.log",
+    "job"      = "nutrifood",
+  }]
+  file_match {
+    enabled = true
+  }
+  forward_to = [loki.process.nutrifood.receiver]
+}
+
+loki.process "nutrifood" {
+  stage.json {
+    expressions = {
+      "component" = "component",
+      "level"     = "level",
+    }
+  }
+  stage.labels {
+    values = {
+      "component" = "",
+      "level"     = "",
+    }
+  }
+  forward_to = [loki.write.grafana_cloud.receiver]
+}
+
+loki.write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_CLOUD_LOKI_URL")
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_LOKI_USER")
+      password = sys.env("GRAFANA_CLOUD_API_KEY")
+    }
+  }
+}

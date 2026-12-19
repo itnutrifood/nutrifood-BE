@@ -31,7 +31,7 @@ def test_supervisor_runs_api() -> None:
     api = config["program:nutrifood"]
     assert api["command"] == (
         "__VENV_PATH__/bin/uvicorn backend.config.asgi:app --host 127.0.0.1 --port 8000 "
-        "--workers 2 --proxy-headers --forwarded-allow-ips=127.0.0.1"
+        "--workers 2 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-access-log"
     )
     assert 'LOG_COMPONENT="api"' in api["environment"]
 

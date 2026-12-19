@@ -1,13 +1,18 @@
+import json
 import logging
 import sys
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import sentry_sdk
 from concurrent_log_handler import ConcurrentTimedRotatingFileHandler
 
 from backend.config.settings import Settings, get_settings
 
-LOG_FORMAT = "%(asctime)s %(levelname)s pid=%(process)d %(name)s %(message)s"
+request_id_context: ContextVar[str | None] = ContextVar("request_id", default=None)
+task_id_context: ContextVar[str | None] = ContextVar("task_id", default=None)
 MANAGED_HANDLER_NAMES = frozenset({"nutrifood-console", "nutrifood-file"})
 FRAMEWORK_LOGGERS = (
     "uvicorn",
@@ -32,6 +37,42 @@ class UTCFormatter(logging.Formatter):
         if datefmt is not None:
             return timestamp.strftime(datefmt)
         return timestamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class JSONFormatter(UTCFormatter):
+    def __init__(self, component: str, environment: str) -> None:
+        super().__init__()
+        self.component = component
+        self.environment = environment
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": self.formatTime(record),
+            "level": record.levelname,
+            "component": self.component,
+            "environment": self.environment,
+            "pid": record.process,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        request_id = request_id_context.get()
+        task_id = task_id_context.get()
+        span = sentry_sdk.get_current_span()
+        if request_id is not None:
+            payload["request_id"] = request_id
+        if task_id is not None:
+            payload["task_id"] = task_id
+        if span is not None:
+            payload["trace_id"] = span.trace_id
+            payload["span_id"] = span.span_id
+        for field in ("event", "http_method", "http_route", "http_status", "duration_ms"):
+            if hasattr(record, field):
+                payload[field] = getattr(record, field)
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            payload["stack"] = self.formatStack(record.stack_info)
+        return json.dumps(payload, ensure_ascii=False)
 
 
 def log_file_path(settings: Settings) -> Path:
@@ -67,7 +108,7 @@ def configure_logging(settings: Settings | None = None) -> None:
     resolved_settings.log_directory.mkdir(parents=True, exist_ok=True)
 
     level = LOG_LEVELS[resolved_settings.log_level]
-    formatter = UTCFormatter(LOG_FORMAT)
+    formatter = JSONFormatter(resolved_settings.log_component, resolved_settings.environment)
 
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.set_name("nutrifood-console")

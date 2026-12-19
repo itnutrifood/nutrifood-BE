@@ -1,17 +1,18 @@
 from collections.abc import Mapping
-from datetime import datetime
-from typing import cast
+from datetime import date, datetime
+from typing import Any, cast
 from uuid import UUID
 
 import asyncpg
 
+from backend.apps.accounts.enums import FitnessGoal, Gender
 from backend.apps.accounts.exceptions import (
     AccountConflictError,
     AccountProvisioningError,
     UserWriteConflictError,
 )
 from backend.apps.accounts.models import FirebaseIdentity
-from backend.apps.accounts.schemas import UserRecord
+from backend.apps.accounts.schemas import UserProfileUpdate, UserRecord
 
 USER_COLUMNS = """
     id,
@@ -20,13 +21,29 @@ USER_COLUMNS = """
     last_name,
     email,
     registration_provider,
+    phone,
+    birth_date,
+    gender,
+    fitness_goal,
+    avatar_url,
     is_active,
     created_at,
     updated_at
 """
 
+USER_PROFILE_FIELDS = (
+    "first_name",
+    "last_name",
+    "phone",
+    "birth_date",
+    "gender",
+    "fitness_goal",
+)
+
 
 def user_from_record(record: Mapping[str, object]) -> UserRecord:
+    gender = cast(str | None, record["gender"])
+    fitness_goal = cast(str | None, record["fitness_goal"])
     return UserRecord(
         id=cast(UUID, record["id"]),
         firebase_uid=cast(str | None, record["firebase_uid"]),
@@ -34,6 +51,11 @@ def user_from_record(record: Mapping[str, object]) -> UserRecord:
         last_name=cast(str | None, record["last_name"]),
         email=cast(str, record["email"]),
         registration_provider=cast(str, record["registration_provider"]),
+        phone=cast(str | None, record["phone"]),
+        birth_date=cast(date | None, record["birth_date"]),
+        gender=Gender(gender) if gender is not None else None,
+        fitness_goal=FitnessGoal(fitness_goal) if fitness_goal is not None else None,
+        avatar_url=cast(str | None, record["avatar_url"]),
         is_active=cast(bool, record["is_active"]),
         created_at=cast(datetime, record["created_at"]),
         updated_at=cast(datetime, record["updated_at"]),
@@ -173,3 +195,93 @@ async def sync_user_profile(
         raise AccountConflictError("Email is already linked to another Firebase account") from None
 
     return user_from_record(record) if record is not None else user
+
+
+def _profile_value(payload: UserProfileUpdate, field_name: str) -> object:
+    value: object = getattr(payload, field_name)
+    if isinstance(value, Gender | FitnessGoal):
+        return value.value
+    return value
+
+
+async def update_user_profile(
+    pool: asyncpg.Pool,
+    user_id: UUID,
+    payload: UserProfileUpdate,
+) -> UserRecord:
+    fields = [
+        field_name for field_name in USER_PROFILE_FIELDS if field_name in payload.model_fields_set
+    ]
+    if not fields:
+        raise ValueError("At least one profile field must be provided")
+
+    params: list[Any] = [_profile_value(payload, field_name) for field_name in fields]
+    assignments = [f"{field_name} = ${index}" for index, field_name in enumerate(fields, start=1)]
+    params.append(user_id)
+
+    record = cast(
+        Mapping[str, object] | None,
+        await pool.fetchrow(
+            f"""
+            UPDATE users
+            SET {", ".join(assignments)}
+            WHERE id = ${len(params)}
+            RETURNING {USER_COLUMNS}
+            """,
+            *params,
+        ),
+    )
+    if record is None:
+        raise RuntimeError("User profile update did not return a row")
+    return user_from_record(record)
+
+
+async def set_user_avatar_url(
+    pool: asyncpg.Pool,
+    user_id: UUID,
+    avatar_url: str,
+) -> tuple[UserRecord, str | None]:
+    """Set the avatar URL and return the updated user with the URL it replaced."""
+    # Locking the row first makes concurrent avatar changes each see the URL they replace.
+    record = cast(
+        Mapping[str, object] | None,
+        await pool.fetchrow(
+            f"""
+            UPDATE users
+            SET avatar_url = $2
+            FROM (
+                SELECT id AS previous_user_id, avatar_url AS previous_avatar_url
+                FROM users
+                WHERE id = $1
+                FOR UPDATE
+            ) AS previous
+            WHERE users.id = previous.previous_user_id
+            RETURNING {USER_COLUMNS}, previous.previous_avatar_url
+            """,
+            user_id,
+            avatar_url,
+        ),
+    )
+    if record is None:
+        raise RuntimeError("User avatar update did not return a row")
+    return user_from_record(record), cast(str | None, record["previous_avatar_url"])
+
+
+async def clear_user_avatar_url(pool: asyncpg.Pool, user_id: UUID) -> str | None:
+    """Clear the avatar URL and return the URL that was removed, if there was one."""
+    previous_avatar_url = await pool.fetchval(
+        """
+        UPDATE users
+        SET avatar_url = NULL
+        FROM (
+            SELECT id AS previous_user_id, avatar_url AS previous_avatar_url
+            FROM users
+            WHERE id = $1 AND avatar_url IS NOT NULL
+            FOR UPDATE
+        ) AS previous
+        WHERE users.id = previous.previous_user_id
+        RETURNING previous.previous_avatar_url
+        """,
+        user_id,
+    )
+    return cast(str | None, previous_avatar_url)

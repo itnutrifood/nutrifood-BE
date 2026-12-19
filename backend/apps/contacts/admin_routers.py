@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query
 
 from backend.apps.common.enums import ContactMessageStatus
+from backend.apps.contacts.enums import ContactMessageTopic
 from backend.apps.contacts.schemas import (
     ContactMessageListResponse,
     ContactMessageRead,
@@ -23,10 +24,17 @@ router = APIRouter(prefix="/contact-messages", tags=["admin:contact-messages"])
 async def list_admin_contact_messages(
     pool: DbPool,
     status_filter: Annotated[ContactMessageStatus | None, Query(alias="status")] = None,
+    topic_filter: Annotated[ContactMessageTopic | None, Query(alias="topic")] = None,
     page: Annotated[int, Query(ge=1)] = 1,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> ContactMessageListResponse:
-    return await list_contact_messages(pool, status_filter, page, limit)
+    return await list_contact_messages(
+        pool,
+        status_filter,
+        page,
+        limit,
+        topic_filter=topic_filter,
+    )
 
 
 @router.get("/{message_id}", response_model=ContactMessageRead)

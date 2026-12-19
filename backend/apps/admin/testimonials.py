@@ -8,7 +8,10 @@ from backend.apps.testimonials.admin_service import (
     list_testimonials,
     update_testimonial,
 )
-from backend.apps.testimonials.exceptions import TestimonialNotFoundError
+from backend.apps.testimonials.exceptions import (
+    TestimonialNotFoundError,
+    TestimonialSubscriptionPlanNotFoundError,
+)
 from backend.apps.testimonials.repository import TESTIMONIAL_COLUMNS
 from backend.apps.testimonials.repository import (
     testimonial_from_record as _testimonial_from_record,
@@ -40,6 +43,7 @@ __all__ = [
     "TestimonialListResponse",
     "TestimonialNotFoundError",
     "TestimonialRead",
+    "TestimonialSubscriptionPlanNotFoundError",
     "TestimonialUpdate",
     "_testimonial_from_record",
     "create_testimonial",

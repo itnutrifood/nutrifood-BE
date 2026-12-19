@@ -393,3 +393,57 @@ async def test_order_confirmation_email_skips_missing_order(
 
     assert await tasks._send_order_preparing_email(ORDER_ID) is False
     assert pool.closed is True
+
+
+def discounted_order() -> OrderRead:
+    return sample_order().model_copy(
+        update={
+            "promo_code": "SAVE10",
+            "discount_amount": Decimal("2.60"),
+            "total": Decimal("25.38"),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("language", "label"),
+    [
+        (LanguageCode.EN_US, "Discount (SAVE10)"),
+        (LanguageCode.HY_AM, "Զեղչ (SAVE10)"),
+        (LanguageCode.RU_RU, "Скидка (SAVE10)"),
+    ],
+)
+def test_order_email_shows_localized_discount_line_with_code(
+    language: LanguageCode,
+    label: str,
+) -> None:
+    emails = (
+        render_order_confirmation(discounted_order(), language),
+        render_order_status_update(discounted_order(), OrderStatus.PREPARING, language),
+    )
+
+    for email in emails:
+        assert f"{label}: -2.60 USD" in email.plain_text
+        assert label in email.html
+        assert "-2.60 USD" in email.html
+        assert "25.38 USD" in email.plain_text
+        assert "25.38 USD" in email.html
+        # The discount sits between the subtotal and the delivery fee.
+        subtotal_index = email.plain_text.index("25.98 USD")
+        discount_index = email.plain_text.index(label)
+        delivery_index = email.plain_text.index("2.00 USD")
+        assert subtotal_index < discount_index < delivery_index
+
+
+@pytest.mark.parametrize("language", list(LanguageCode))
+def test_order_email_omits_discount_line_without_discount(language: LanguageCode) -> None:
+    emails = (
+        render_order_confirmation(sample_order(), language),
+        render_order_status_update(sample_order(), OrderStatus.DELIVERED, language),
+    )
+
+    for email in emails:
+        for label in ("Discount", "Զեղչ", "Скидка"):
+            assert label not in email.plain_text
+            assert label not in email.html
+        assert "${" not in email.html

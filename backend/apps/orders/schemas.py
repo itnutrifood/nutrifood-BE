@@ -3,11 +3,12 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 
 from backend.apps.common.enums import LanguageCode, OrderStatus, PaymentMethod, PaymentStatus
 from backend.apps.common.pagination import Page
 from backend.apps.products.schemas import LocalizedText
+from backend.apps.promotions.schemas import OptionalPromoCodeInput
 from backend.apps.users.addresses.enums import AddressLocationSource, ArmeniaRegion, Country
 from backend.apps.users.addresses.schemas import AddressLocation
 
@@ -38,6 +39,7 @@ class PlaceOrderRequest(BaseModel):
     contact_phone: ContactPhone
     requested_delivery_at: AwareDatetime | None = None
     delivery_notes: DeliveryNotes | None = None
+    promo_code: OptionalPromoCodeInput = None
 
 
 class DeliveryAddressSnapshot(BaseModel):
@@ -73,6 +75,8 @@ class OrderSummaryRead(BaseModel):
     payment_method: PaymentMethod
     payment_status: PaymentStatus
     subtotal: Decimal
+    promo_code: str | None = None
+    discount_amount: Decimal = Decimal("0.00")
     delivery_fee: Decimal
     total: Decimal
     currency: str
@@ -83,12 +87,20 @@ class OrderSummaryRead(BaseModel):
     requested_delivery_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    item_count: int = 0
+    preview_image_urls: list[str] = Field(default_factory=list)
+
+
+class OrderStatusEventRead(BaseModel):
+    status: OrderStatus
+    created_at: datetime
 
 
 class OrderRead(OrderSummaryRead):
     delivery_address: DeliveryAddressSnapshot
     delivery_notes: str | None
     items: list[OrderItemRead]
+    status_history: list[OrderStatusEventRead] = Field(default_factory=list)
 
 
 class OrderListResponse(Page[OrderSummaryRead]):

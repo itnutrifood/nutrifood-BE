@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 
@@ -11,7 +12,7 @@ from backend.apps.accounts.exceptions import (
     UserWriteConflictError,
 )
 from backend.apps.accounts.models import FirebaseIdentity
-from backend.apps.accounts.schemas import UserIdentity, UserRecord
+from backend.apps.accounts.schemas import UserIdentity, UserProfileUpdate, UserRead, UserRecord
 from backend.config.settings import Settings
 
 
@@ -96,6 +97,11 @@ def identity_from_user(
         last_name=user.last_name,
         email=user.email,
         registration_provider=user.registration_provider,
+        phone=user.phone,
+        birth_date=user.birth_date,
+        gender=user.gender,
+        fitness_goal=user.fitness_goal,
+        avatar_url=user.avatar_url,
         sign_in_provider=firebase_identity.sign_in_provider,
         roles=firebase_identity.roles,
         created_at=user.created_at,
@@ -128,3 +134,16 @@ async def get_or_create_user(
         if concurrent_user is not None:
             return concurrent_user
         raise AccountConflictError("Email is already linked to another Firebase account") from None
+
+
+def user_read_from_record(user: UserRecord) -> UserRead:
+    return UserRead.model_validate(user.model_dump(include=set(UserRead.model_fields)))
+
+
+async def update_current_user_profile(
+    pool: asyncpg.Pool,
+    user_id: UUID,
+    payload: UserProfileUpdate,
+) -> UserRead:
+    user = await repository.update_user_profile(pool, user_id, payload)
+    return user_read_from_record(user)

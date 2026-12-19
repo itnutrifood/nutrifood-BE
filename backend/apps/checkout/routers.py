@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Header
 from fastapi import status as http_status
 
 from backend.apps.accounts.dependencies import RequireAuth
-from backend.apps.checkout.service import place_order
+from backend.apps.checkout.schemas import PromoCodePreviewRead, PromoCodePreviewRequest
+from backend.apps.checkout.service import place_order, preview_promo_code
 from backend.apps.common.localization import resolve_email_language
 from backend.apps.orders.schemas import OrderRead, PlaceOrderRequest
 from backend.config.database import DbPool
@@ -41,4 +42,20 @@ async def place_cart_order(
         idempotency_key,
         settings.catalog_currency,
         resolve_email_language(selected_locale, accept_language),
+    )
+
+
+@router.post("/promo-code", response_model=PromoCodePreviewRead)
+async def preview_cart_promo_code(
+    payload: PromoCodePreviewRequest,
+    current_user: RequireAuth,
+    pool: DbPool,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> PromoCodePreviewRead:
+    """Show the discount a code gives on the current cart; nothing is redeemed until checkout."""
+    return await preview_promo_code(
+        pool,
+        current_user.id,
+        payload.code,
+        settings.catalog_currency,
     )

@@ -13,6 +13,7 @@ USER_ID = UUID("50000000-0000-0000-0000-000000000001")
 SUBSCRIPTION_ID = UUID("60000000-0000-0000-0000-000000000001")
 PLAN_ID = UUID("30000000-0000-0000-0000-000000000001")
 OTHER_PLAN_ID = UUID("30000000-0000-0000-0000-000000000002")
+PRODUCT_ID = UUID("10000000-0000-0000-0000-000000000001")
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -88,8 +89,53 @@ def plan_record(plan_id: UUID = PLAN_ID) -> dict[str, object]:
         "status": "active",
         "sort_order": 20,
         "additional_info": json.dumps({"EN-US": ["45g+ protein per meal"]}),
+        "tagline": json.dumps({"EN-US": "Engineered for peak performance"}),
+        "highlights": json.dumps({"EN-US": ["42g+ protein"]}),
+        "perks": json.dumps({"EN-US": ["Free delivery"]}),
+        "badge": "best_value",
+        "image_url": "https://assets.example.test/subscription-plans/images/plan.webp",
+        "daily_schedule": json.dumps(
+            [
+                {
+                    "time": "08:00",
+                    "label": {
+                        "HY-AM": "Նախաճաշ",
+                        "EN-US": "Breakfast",
+                        "RU-RU": "Завтрак",
+                    },
+                    "meal_name": {"EN-US": "Protein oats", "RU-RU": "Протеиновая овсянка"},
+                    "calories_kcal": 420,
+                },
+                {
+                    "time": "13:00",
+                    "label": {"HY-AM": "Ճաշ", "EN-US": "Lunch", "RU-RU": "Обед"},
+                    "calories_kcal": 650,
+                },
+                {
+                    "time": "19:30",
+                    "label": {"HY-AM": "Ընթրիք", "EN-US": "Dinner", "RU-RU": "Ужин"},
+                },
+            ]
+        ),
         "created_at": NOW,
         "updated_at": NOW,
+    }
+
+
+def sample_meal_record(plan_id: UUID = PLAN_ID) -> dict[str, object]:
+    return {
+        "subscription_plan_id": plan_id,
+        "id": PRODUCT_ID,
+        "slug": "chicken-bowl",
+        "title": json.dumps(
+            {
+                "HY-AM": "Հավով բաժակ",
+                "EN-US": "Chicken Bowl",
+                "RU-RU": "Боул с курицей",
+            }
+        ),
+        "image_url": "https://assets.example.test/products/images/chicken.webp",
+        "price": Decimal("4500.00"),
     }
 
 
@@ -143,6 +189,12 @@ class UserSubscriptionPool:
             return plan_record(plan_id)
 
         raise AssertionError(f"Unexpected query: {query}")
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        assert "FROM subscription_plan_products AS spp" in query
+        plan_ids = args[0]
+        assert isinstance(plan_ids, list)
+        return [sample_meal_record(plan_id) for plan_id in plan_ids]
 
     async def execute(self, query: str, *args: object) -> str:
         assert "UPDATE user_subscriptions" in query
@@ -201,6 +253,31 @@ def test_temporary_subscribe_creates_localized_subscription(monkeypatch: Any) ->
             "status": "active",
             "sort_order": 20,
             "additional_info": ["45g+ protein per meal"],
+            "tagline": "Engineered for peak performance",
+            "highlights": ["42g+ protein"],
+            "perks": ["Free delivery"],
+            "badge": "best_value",
+            "image_url": "https://assets.example.test/subscription-plans/images/plan.webp",
+            "sample_meals": [
+                {
+                    "id": str(PRODUCT_ID),
+                    "slug": "chicken-bowl",
+                    "title": "Chicken Bowl",
+                    "image_url": "https://assets.example.test/products/images/chicken.webp",
+                    "price": "4500.00",
+                }
+            ],
+            "daily_schedule": [
+                {
+                    "time": "08:00",
+                    "label": "Breakfast",
+                    "meal_name": "Protein oats",
+                    "calories_kcal": 420,
+                },
+                {"time": "13:00", "label": "Lunch", "meal_name": None, "calories_kcal": 650},
+                {"time": "19:30", "label": "Dinner", "meal_name": None, "calories_kcal": None},
+            ],
+            "daily_calories_total": 1070,
             "created_at": NOW.isoformat().replace("+00:00", "Z"),
             "updated_at": NOW.isoformat().replace("+00:00", "Z"),
         },
@@ -271,9 +348,35 @@ def test_current_subscription_can_be_read_and_cancelled(monkeypatch: Any) -> Non
 
     assert read_response.status_code == 200
     assert read_response.json()["plan"]["id"] == str(PLAN_ID)
+    assert read_response.json()["plan"]["sample_meals"][0]["title"] == "Chicken Bowl"
+    assert read_response.json()["plan"]["daily_calories_total"] == 1070
     assert cancel_response.status_code == 204
     assert cancel_response.content == b""
     assert pool.cancel_args == (USER_ID, PLAN_ID, "cancelled", "active")
+
+
+def test_current_subscription_plan_schedule_uses_requested_language(monkeypatch: Any) -> None:
+    pool = UserSubscriptionPool(current=subscription_record())
+    app = configure_test_app(monkeypatch, pool)
+
+    try:
+        with TestClient(app) as client:
+            response = client.get("/api/v1/ru-ru/subscriptions/current")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["plan"]["daily_schedule"] == [
+        {
+            "time": "08:00",
+            "label": "Завтрак",
+            "meal_name": "Протеиновая овсянка",
+            "calories_kcal": 420,
+        },
+        {"time": "13:00", "label": "Обед", "meal_name": None, "calories_kcal": 650},
+        {"time": "19:30", "label": "Ужин", "meal_name": None, "calories_kcal": None},
+    ]
+    assert response.json()["plan"]["daily_calories_total"] == 1070
 
 
 def test_current_subscription_returns_not_found_when_absent(monkeypatch: Any) -> None:
